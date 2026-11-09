@@ -228,6 +228,7 @@ impl Collection {
                 false,
                 RefDataValue::Collection { active_scope: previous_scope },
                 &Timespec::EPOCH,
+                false,
             ) {
                 // the result is available immediately; queue
                 // Re-derive after re-entrant call per BunTestCell::get aliasing contract.

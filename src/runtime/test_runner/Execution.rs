@@ -97,12 +97,6 @@ pub(crate) struct Execution {
     /// The entry whose callback is on the stack, which `get_current_state_data()` can't name in a concurrent group.
     /// Cleared before the call's microtasks drain, because those can resume other tests in the group.
     pub(crate) on_stack: core::cell::Cell<Option<EntryData>>,
-    /// When the time limit timer of the file last fired.
-    pub(crate) timer_fired_at: Timespec,
-    /// `run_pending_step` declined a step, and declines until a task has called `run`. That `run` judges an entry that already ran at `step_left_at` by `timer_fired_at`, not by its own clock.
-    pub(crate) step_was_left: bool,
-    /// When `step_was_left` was set.
-    pub(crate) step_left_at: Timespec,
 }
 
 pub(crate) struct ConcurrentGroup {
@@ -116,6 +110,8 @@ pub(crate) struct ConcurrentGroup {
     pub(crate) failure_skip_to: usize,
     /// Like `ExecutionSequence::pending_matchers`, for matchers whose calling sequence isn't known.
     pub(crate) pending_matchers: u32,
+    /// Whether every test of the group is Vitest's. Known once the group has started.
+    pub(crate) is_vitest: bool,
 }
 
 impl ConcurrentGroup {
@@ -128,6 +124,7 @@ impl ConcurrentGroup {
             failure_skip_to: next_index,
             next_sequence_index: 0,
             pending_matchers: 0,
+            is_vitest: false,
         }
     }
 
@@ -431,9 +428,6 @@ impl Execution {
             sequences: Box::default(),
             group_index: 0,
             on_stack: core::cell::Cell::new(None),
-            timer_fired_at: Timespec::EPOCH,
-            step_was_left: false,
-            step_left_at: Timespec::EPOCH,
         }
     }
 
@@ -1016,12 +1010,21 @@ fn step_group(
         let Some(group) = this.active_group() else {
             return Ok(ExpectDeferred::step_file_end(buntest_strong, global_this, now));
         };
-        if !group.executing {
+        let is_starting = !group.executing;
+        if is_starting {
             Execution::on_group_started(global_this);
             group.executing = true;
         }
         // Raw, so that it does not alias the `&mut Execution` that step_group_one re-derives.
         let group_ptr = NonNull::from(group);
+        if is_starting {
+            // SAFETY: points into `this.groups`, disjoint from the `this.sequences` read here.
+            let group = unsafe { &mut *group_ptr.as_ptr() };
+            group.is_vitest = this.sequences[group.sequence_start..group.sequence_end]
+                .iter()
+                // SAFETY: arena-owned entry
+                .all(|sequence| sequence.test_entry.is_some_and(|entry| unsafe { entry.as_ref() }.calling.is_vitest()));
+        }
 
         // loop over items in the group and advance their execution
 
@@ -1196,10 +1199,7 @@ fn step_sequence_one(
         };
         // SAFETY: arena-owned entry
         let active_entry = unsafe { &mut *active_entry_ptr.as_ptr() };
-        // `timespec` is the start of the entry plus its timeout.
-        let ran_when_step_was_left = this.step_was_left && active_entry.timespec.order(&this.step_left_at.add_ms(i64::from(active_entry.timeout))).is_lt();
-        let judged_at = if ran_when_step_was_left { this.timer_fired_at } else { *now };
-        if active_entry.evaluate_timeout(sequence, &judged_at) {
+        if active_entry.evaluate_timeout(sequence, now) {
             if let Some(context) = sequence.context.as_ref().map(Strong::get) {
                 TestContext::abort_signal(context, global_this);
             }
@@ -1348,6 +1348,10 @@ fn step_sequence_one(
         // The callback re-enters and reaches the sequence on its own, so no `&mut` is held across it.
         let sequence_ptr = NonNull::from(sequence);
         global_this.bun_vm().as_mut().is_running_vitest_entry = next_item.calling.is_vitest();
+        // SAFETY: group points into this.groups; read-only.
+        let group_ref = unsafe { group.as_ref() };
+        // Which test of a concurrent group rejects a promise isn't known, so the group has to be Vitest's as a whole.
+        let is_vitest = if group_ref.sequence_end - group_ref.sequence_start > 1 { group_ref.is_vitest } else { next_item.calling.is_vitest() };
         if BunTest::run_test_callback(
             buntest_strong,
             global_this,
@@ -1356,6 +1360,7 @@ fn step_sequence_one(
             next_item.calling == Calling::Jest { done: true },
             callback_data,
             &next_item.timespec,
+            is_vitest,
         )
         .is_some()
         {

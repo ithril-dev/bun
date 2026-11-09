@@ -2942,70 +2942,114 @@ describe.concurrent("behavior depends on the module a function is imported from"
     expect(bun.exitCode).toBe(1);
   });
 
-  // The test that left it decides, not the test that runs next.
-  test("a rejection left by the callback that settles a test goes to the listeners if that test is vitest's", async () => {
-    const file = (leaves: string, next: string) => `
+  // The listeners get what a test or hook of vitest rejects. The callback that a promise was rejected under decides
+  // that, and the one that runs when the promise is reported doesn't.
+  describe("a promise that the callback that settles a test rejected", () => {
+    const leave = `
+      await new Promise(resolve => {
+        setTimeout(() => {
+          Promise.reject(new Error("left"));
+          resolve();
+        });
+      });
+    `;
+    const header = `
       import * as bun from "bun:test";
       import * as vitest from "vitest";
       process.on("unhandledRejection", error => console.log("heard", error.message));
-      ${leaves}.test("leaves", async () => {
-        await new Promise(resolve => {
-          setTimeout(() => {
-            Promise.reject(new Error("left"));
-            resolve();
-          });
-        });
-      });
-      ${next}.test("next", () => {});
     `;
-    const [ofBun, ofVitest] = await Promise.all([
-      runTests({ "a.test.js": file("bun", "vitest") }),
-      runTests({ "a.test.js": file("vitest", "bun") }),
-    ]);
-    expect({ log: ofBun.log, results: ofBun.results, errors: ofBun.errors, exitCode: ofBun.exitCode }).toEqual({
-      log: [],
-      results: ["(fail) leaves", "(pass) next"],
-      errors: ["error: left"],
-      exitCode: 1,
-    });
-    expect({
-      log: ofVitest.log,
-      results: ofVitest.results,
-      errors: ofVitest.errors,
-      exitCode: ofVitest.exitCode,
-    }).toEqual({
-      log: ["heard left"],
-      results: ["(pass) leaves", "(pass) next"],
-      errors: [],
-      exitCode: 0,
-    });
-  });
+    const run = async (file: string) => {
+      const { log, results, errors, stderr, exitCode } = await runTests({ "a.test.js": header + file });
+      return { log, results, errors, isBetweenTests: stderr.includes("Unhandled error between tests"), exitCode };
+    };
+    const heard = { log: ["heard left"], errors: [], isBetweenTests: false, exitCode: 0 };
+    const notHeard = { log: [], errors: ["error: left"], isBetweenTests: true, exitCode: 1 };
 
-  // An aroundEach() hook is called like a hook of Vitest in every module. The test that left it still decides.
-  test("a rejection left by the callback that settles a bun:test test inside aroundEach() fails that test", async () => {
-    const { log, results, errors, exitCode } = await runTests({
-      "a.test.js": `
-        import { aroundEach, test } from "bun:test";
-        process.on("unhandledRejection", error => console.log("heard", error.message));
-        aroundEach(async runTest => {
-          await runTest();
-        });
-        test("leaves", async () => {
+    test("goes to the listeners if that test is vitest's, whatever runs next", async () => {
+      const file = (leaves: string, next: string) => `
+        ${leaves}.test("leaves", async () => {${leave}});
+        ${next}.test("next", () => {});
+      `;
+      const [ofBun, ofVitest] = await Promise.all([run(file("bun", "vitest")), run(file("vitest", "bun"))]);
+      expect(ofBun).toEqual({ results: ["(pass) leaves", "(pass) next"], ...notHeard });
+      expect(ofVitest).toEqual({ results: ["(pass) leaves", "(pass) next"], ...heard });
+    });
+
+    test("goes to the listeners with the other promises of that callback, after a listener ended the test", async () => {
+      const file = `
+        let end;
+        let count = 0;
+        process.on("unhandledRejection", () => void (++count === 1 && end()));
+        vitest.test("leaves", async () => {
           await new Promise(resolve => {
+            end = resolve;
             setTimeout(() => {
               Promise.reject(new Error("left"));
-              resolve();
+              Promise.reject(new Error("left"));
             });
           });
         });
-        test("next", () => {});
-      `,
+        bun.test("next", () => {});
+      `;
+      expect(await run(file)).toEqual({
+        results: ["(pass) leaves", "(pass) next"],
+        ...heard,
+        log: ["heard left", "heard left"],
+      });
     });
-    expect({ log, results, errors, exitCode }).toEqual({
-      log: [],
-      results: ["(fail) leaves", "(pass) next"],
-      errors: ["error: left"],
-      exitCode: 1,
+
+    test("doesn't go to the listeners from a bun:test hook of a vitest test", async () => {
+      const file = `
+        bun.beforeEach(async () => {${leave}});
+        vitest.test("next", () => {});
+      `;
+      expect(await run(file)).toEqual({ results: ["(pass) next"], ...notHeard });
+    });
+
+    // An aroundEach() hook is called like a hook of vitest in every module, and it is what runs after the test.
+    test("doesn't go to the listeners from a bun:test test inside aroundEach()", async () => {
+      const file = `
+        bun.aroundEach(async runTest => {
+          await runTest();
+        });
+        bun.test("leaves", async () => {${leave}});
+        bun.test("next", () => {});
+      `;
+      expect(await run(file)).toEqual({ results: ["(pass) leaves", "(pass) next"], ...notHeard });
+    });
+
+    // Which test of a concurrent group rejected a promise isn't known.
+    test("goes to the listeners from a concurrent group only if every test of the group is vitest's", async () => {
+      const file = (other: string) => `
+        ${other}.test.concurrent("other", () => {});
+        vitest.test.concurrent("leaves", async () => {${leave}});
+        vitest.test("next", () => {});
+      `;
+      const [mixed, ofVitest] = await Promise.all([run(file("bun")), run(file("vitest"))]);
+      const results = ["(pass) other", "(pass) leaves", "(pass) next"];
+      expect(mixed).toEqual({ results, ...notHeard });
+      expect(ofVitest).toEqual({ results, ...heard });
+    });
+
+    test("doesn't make the listeners get what the next file rejects while it loads", async () => {
+      const { log, results, errors, exitCode } = await runTests({
+        "a.test.js": `
+          import { test } from "vitest";
+          process.on("unhandledRejection", error => console.log("heard", error.message));
+          test("last of its file", () => {});
+        `,
+        "b.test.js": `
+          import { test } from "bun:test";
+          Promise.reject(new Error("left"));
+          test("first of its file", () => {});
+        `,
+      });
+      expect({ log, results, errors, exitCode }).toEqual({
+        log: [],
+        results: ["(pass) last of its file", "(pass) first of its file"],
+        errors: ["error: left"],
+        exitCode: 1,
+      });
     });
   });
 

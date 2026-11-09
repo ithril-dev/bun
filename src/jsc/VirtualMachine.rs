@@ -56,7 +56,32 @@ pub use bun_core::STRING_ALLOCATION_LIMIT;
 // Type aliases
 // ──────────────────────────────────────────────────────────────────────────
 
-pub(crate) type OnUnhandledRejection = fn(&mut VirtualMachine, &JSGlobalObject, JSValue);
+/// The last argument is whose error it is: the owner that `unhandled_rejection_owned` got, or [`VirtualMachine::OWNER_IS_CURRENT`].
+pub(crate) type OnUnhandledRejection = fn(&mut VirtualMachine, &JSGlobalObject, JSValue, JSValue);
+
+/// What `bun test` owns a rejected promise by, as the int32 that `RejectedPromiseQueue` keeps with it: the callback of the runner that had started last.
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+pub struct TestCallbackOwner(u32);
+
+impl TestCallbackOwner {
+    /// The owner for the callback that starts next. `is_vitest`: the `process` listeners take what it rejects first.
+    #[must_use]
+    pub fn next(self, is_vitest: bool) -> Self {
+        Self(((self.0 >> 1).wrapping_add(1) << 1) | u32::from(is_vitest))
+    }
+
+    pub fn from_owner(owner: JSValue) -> Option<Self> {
+        owner.is_int32().then(|| Self(owner.as_int32() as u32))
+    }
+
+    pub fn is_vitest(self) -> bool {
+        self.0 & 1 != 0
+    }
+
+    pub fn to_int32(self) -> i32 {
+        self.0 as i32
+    }
+}
 pub(crate) type MacroMap = bun_collections::ArrayHashMap<i32, JSValue>;
 pub type ExceptionList = Vec<crate::exception_list::JsException>;
 
@@ -399,7 +424,7 @@ pub struct VirtualMachine {
     /// When true, drainMicrotasksWithGlobal is suppressed. `Cell` for the same
     /// reason as [`Self::is_inside_deferred_task_queue`].
     pub(crate) suppress_microtask_drain: core::cell::Cell<bool>,
-    /// Set when a `bun test` test or hook finishes. The next microtask drain with no JS on the stack runs the next one, or keeps this set if the runner declines.
+    /// Set when a `bun test` test or hook finishes. The next microtask drain with no JS on the stack runs the next one.
     pub has_pending_test_step: core::cell::Cell<bool>,
 
     pub channel_ref: Async::KeepAlive,
@@ -1922,6 +1947,7 @@ impl VirtualMachine {
         this: &mut VirtualMachine,
         _: &JSGlobalObject,
         value: JSValue,
+        _owner: JSValue,
     ) {
         this.unhandled_error_counter += 1;
         value.ensure_still_alive();
@@ -1950,6 +1976,7 @@ impl VirtualMachine {
         this: &mut VirtualMachine,
         _: &JSGlobalObject,
         value: JSValue,
+        _owner: JSValue,
     ) {
         // SAFETY: BORROW_PARAM ptr set by caller; outlives this call.
         let list = this
@@ -2260,7 +2287,7 @@ impl VirtualMachine {
                 }
             }
             self.unhandled_error_counter += 1;
-            (self.on_unhandled_rejection)(self, global_object, err);
+            (self.on_unhandled_rejection)(self, global_object, err, Self::OWNER_IS_CURRENT);
             return true;
         }
 
@@ -2273,7 +2300,7 @@ impl VirtualMachine {
                 // normal path; process_exit() RETURNS on a worker, so the
                 // main-thread process_exit(7)+panic below would crash.
                 self.exit_handler.exit_code = 1;
-                (self.on_unhandled_rejection)(self, global_object, err);
+                (self.on_unhandled_rejection)(self, global_object, err, Self::OWNER_IS_CURRENT);
                 return false;
             }
             self.run_error_handler(err, None);
@@ -2308,7 +2335,7 @@ impl VirtualMachine {
             // TODO maybe we want a separate code path for uncaught exceptions
             self.unhandled_error_counter += 1;
             self.exit_handler.exit_code = 1;
-            (self.on_unhandled_rejection)(self, global_object, err);
+            (self.on_unhandled_rejection)(self, global_object, err, Self::OWNER_IS_CURRENT);
         }
         // Note: this reset must cover BOTH the FFI call and the
         // `onUnhandledRejection` callback above. The flag must stay raised
@@ -3015,8 +3042,8 @@ pub struct RuntimeHooks {
     /// `handleRejectedPromises` and falls through to `tickWithoutIdle` when
     /// idle — folding it into `auto_tick` would change shutdown semantics.
     pub auto_tick_active: unsafe fn(vm: *mut VirtualMachine),
-    /// Runs the next `bun test` test or hook, or returns false to keep the step pending. See [`VirtualMachine::has_pending_test_step`].
-    pub run_pending_test_step: fn(global: &JSGlobalObject) -> bool,
+    /// Runs the next `bun test` test or hook. See [`VirtualMachine::has_pending_test_step`].
+    pub run_pending_test_step: fn(global: &JSGlobalObject),
     /// `printException` / `printErrorlikeObject` — formats `value` (or its
     /// wrapped `JSC::Exception`) to stderr via `ConsoleObject::Formatter`.
     /// High tier
@@ -4705,6 +4732,9 @@ impl VirtualMachine {
         }
     }
 
+    /// The owner of an error that is reported as it happens: the context that is current.
+    pub const OWNER_IS_CURRENT: JSValue = JSValue::NULL;
+
     /// Routes an unhandled promise rejection to the configured handler, bumping the unhandled-error counter.
     pub fn unhandled_rejection(
         &mut self,
@@ -4718,7 +4748,7 @@ impl VirtualMachine {
     }
 
     /// `owner`: the `Bun.ModuleGraph` in whose context the promise was rejected (its `onError`
-    /// takes it), or null. The tracker queue reports after the fact, so it decided when it happened.
+    /// takes it), its [`TestCallbackOwner`], or null. The tracker queue reports after the fact, so it decided when it happened.
     pub fn unhandled_rejection_owned(
         &mut self,
         global_object: &JSGlobalObject,
@@ -4741,14 +4771,15 @@ impl VirtualMachine {
         }
 
         if isBunTest.load(core::sync::atomic::Ordering::Relaxed) {
-            if self.is_running_vitest_entry
-                && Bun__handleUnhandledRejection(global_object, reason, promise) > 0
-            {
+            // Another callback can run by now, so the one that the promise was rejected under decides.
+            let is_vitest = TestCallbackOwner::from_owner(owner)
+                .map_or(self.is_running_vitest_entry, TestCallbackOwner::is_vitest);
+            if is_vitest && Bun__handleUnhandledRejection(global_object, reason, promise) > 0 {
                 let _ = self.event_loop_mut().drain_microtasks();
                 return;
             }
             self.unhandled_error_counter += 1;
-            (self.on_unhandled_rejection)(self, global_object, reason);
+            (self.on_unhandled_rejection)(self, global_object, reason, owner);
             return;
         }
 
@@ -4831,7 +4862,7 @@ impl VirtualMachine {
             }
         }
         self.unhandled_error_counter += 1;
-        (self.on_unhandled_rejection)(self, global_object, reason);
+        (self.on_unhandled_rejection)(self, global_object, reason, owner);
     }
 
     /// The promise of the latest load of the entry point. `--hot` looks at it on every tick,

@@ -174,6 +174,27 @@ test("test 1", () => {
 Promise.reject(new Error("Unhandled rejection"));
 ```
 
+A rejected promise that nothing handles belongs to the test or hook that was running when the promise was rejected. `bun test` reports it after that callback has returned. If the next test or hook has started by then, the rejection fails no test, because that one didn't reject it:
+
+```ts title="test.ts" icon="/icons/typescript.svg"
+import { test } from "bun:test";
+
+test("test 1", async () => {
+  await new Promise<void>(resolve => {
+    setTimeout(() => {
+      // Nothing handles this promise, and the same callback ends the test
+      Promise.reject(new Error("Unhandled rejection"));
+      resolve();
+    });
+  });
+});
+
+test("test 2", () => {});
+
+// bun test reports this as "Unhandled error between tests", passes both tests
+// (2 pass, 1 error), and exits with code 1
+```
+
 If a file throws at the top level, or a top-level `await` rejects, the file fails to load and none of its tests run.
 
 ### Unsettled Top-Level Await
