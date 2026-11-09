@@ -148,6 +148,8 @@ public:
         VirtualModuleMap moduleMocksBeingLoaded = {};
         // Mocks of modules that a load in flight had asked for, oldest first. Each patches its module: an ES module once its body has run, another once it has loaded.
         Vector<JSC::Strong<JSC::JSObject>> moduleMocksWaitingForModule = {};
+        // By module: what require() had made of a mock that was removed while the module was being fetched, and that fetch (Bun::moduleObjectOfRemovedMock()).
+        WTF::UncheckedKeyHashMap<String, std::pair<JSC::Strong<JSC::JSObject>, JSC::Strong<JSC::JSObject>>> moduleObjectsOfRemovedMocks = {};
         // Modules that vi.importActual() was the first to load, under their own key because nothing mocked them yet.
         WTF::UncheckedKeyHashSet<String> loadedByImportActual = {};
 
@@ -182,6 +184,7 @@ public:
             fetchesOfModulesAskedFor.clear();
             moduleMocksBeingLoaded.clear();
             moduleMocksWaitingForModule.clear();
+            moduleObjectsOfRemovedMocks.clear();
             loadedByImportActual.clear();
 #if ENABLE(AOT)
             compiledMocksToRun.clear();
@@ -267,6 +270,7 @@ class JSSourceCode;
 }
 
 namespace Bun {
+class JSCommonJSModule;
 JSC::JSValue runVirtualModule(Zig::GlobalObject*, BunString* specifier, bool& wasModuleMock, Zig::BunPlugin::OnLoad::Matches& onLoad);
 JSC::JSValue findModuleMock(Zig::GlobalObject*, const BunString* specifier);
 // Returns null if the factory has settled or the generated ES module will call it (never when `synchronous`), else a promise for that.
@@ -305,5 +309,7 @@ void patchImportsThatHaveLoaded(Zig::GlobalObject*, JSC::JSModuleLoader*, JSC::J
 void patchModuleWhoseBodyHasRun(Zig::GlobalObject*, JSC::JSModuleLoader*, JSC::JSValue moduleRecord);
 // The loader has made the record of `key` of the module object in `requireMap`, which had run before (`hadRun`) or not. If that was a waiting mock's, the record has no original.
 void didMakeRecordOfModuleObject(Zig::GlobalObject*, JSC::JSMap* requireMap, const JSC::Identifier& key, bool hadRun);
+// The loader is about to make the record of `key` and finds no module object in `requireMap`. Returns the one that a mock took along when it was removed after the loader was handed the file, if any.
+JSCommonJSModule* moduleObjectOfRemovedMock(Zig::GlobalObject*, JSC::JSMap* requireMap, const JSC::Identifier& key);
 JSC::Structure* createModuleMockStructure(JSC::VM& vm, JSC::JSGlobalObject* globalObject, JSC::JSValue prototype);
 }

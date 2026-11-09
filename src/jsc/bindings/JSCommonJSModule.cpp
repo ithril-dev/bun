@@ -1835,7 +1835,13 @@ static JSC::SourceCode commonJSModuleSyntheticSourceCode(const SourceOrigin& sou
                 RETURN_IF_EXCEPTION(scope, void());
 
                 if (entry) {
-                    if (auto* moduleObject = dynamicDowncast<JSCommonJSModule>(entry)) {
+                    auto* moduleObject = dynamicDowncast<JSCommonJSModule>(entry);
+                    // This function is reached without bun:test too: the lookup is a door of the feature Test.
+                    if (!moduleObject) [[unlikely]] {
+                        moduleObject = JSC::callRemovable<Bun::Feature::Test, JSC::RemovedFeatureStub::ReturnDefault, Bun::moduleObjectOfRemovedMock>(globalObject, requireMap, moduleKey);
+                        RETURN_IF_EXCEPTION(scope, void());
+                    }
+                    if (moduleObject) {
                         bool hadRun = moduleObject->hasEvaluated;
                         if (!hadRun) {
                             evaluateCommonJSModuleOnce(
@@ -1862,7 +1868,7 @@ static JSC::SourceCode commonJSModuleSyntheticSourceCode(const SourceOrigin& sou
                         moduleObject->toSyntheticSource(globalObject, moduleKey, exportNames, exportValues);
                         RETURN_IF_EXCEPTION(scope, void());
                         if (!globalObject->onLoadPlugins.moduleMocksWaitingForModule.isEmpty()) [[unlikely]]
-                            JSC::callRemovable<Bun::Feature::Test, JSC::RemovedFeatureStub::ReturnDefault, Bun::didMakeRecordOfModuleObject>(globalObject, requireMap, moduleKey, hadRun);
+                            RELEASE_AND_RETURN(scope, (JSC::callRemovable<Bun::Feature::Test, JSC::RemovedFeatureStub::ReturnDefault, Bun::didMakeRecordOfModuleObject>(globalObject, requireMap, moduleKey, hadRun)));
                     }
                 } else {
                     // require map was cleared of the entry

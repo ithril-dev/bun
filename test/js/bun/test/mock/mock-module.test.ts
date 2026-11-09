@@ -7356,7 +7356,6 @@ describe.concurrent("a module that is mocked while a module which imports it has
       imports = "",
       seen = "",
       required = false,
-      ranAtMost = 1,
     } = {},
   ) {
     const graph = `
@@ -7366,7 +7365,9 @@ describe.concurrent("a module that is mocked while a module which imports it has
       import { atLoad, now } from "./cart.js";
     `;
     // Where the transpiler threads decide whether the body of the module runs, it still never runs twice for one test file.
-    const sees = `(expect(${counted(name)}).toBeLessThanOrEqual(${ranAtMost}), expect([rate, atLoad, now(), ${counted(name)}${seen && ", " + seen}]).toEqual(${expected}))`;
+    // Test files that share a process share the count, so each file takes off what the file before it saw.
+    const seenBefore = `(globalThis.countsSeen ??= {})[${JSON.stringify(name)}]`;
+    const sees = `(expect(${counted(name)} - (${seenBefore} ?? 0)).toBeLessThanOrEqual(1), ${seenBefore} = ${counted(name)}, expect([rate, atLoad, now(), ${counted(name)}${seen && ", " + seen}]).toEqual(${expected}))`;
     const files: Record<string, string> = {
       [`${name}/mocks.cjs`]: `const { jest, mock, vi } = require("bun:test");\n${mocks}`,
       [`${name}/cart.js`]: `import { ${exported} as rate } from ${JSON.stringify(specifier)}; export const atLoad = rate; export const now = () => rate;`,
@@ -7622,7 +7623,26 @@ describe.concurrent("a module that is mocked while a module which imports it has
             commonJS("a CommonJS module"),
           ),
         );
-      await expectFixturesToPassWith(delivery, files, delivery.handsBack ? 11 : 10);
+      // The loader runs a CommonJS module that mocks itself, and makes the module of what the mock has left. The mock has the
+      // exports of the file all the same: a module of the same graph that removes the mock gets them from require().
+      const itself = "a CommonJS module that mocks itself";
+      if (delivery === atOnce)
+        Object.assign(
+          files,
+          asked(
+            itself,
+            `const mocked = require("./tax.cjs").rate; jest.dontMock("./tax.cjs"); globalThis.required = [mocked, require("./tax.cjs").rate];`,
+            `["mock", "mock", "mock", 1, ["mock", "real"]]`,
+            {
+              specifier: "./tax.cjs",
+              tax: `${count(itself)}; exports.rate = "real"; require("bun:test").${mocks("./tax.cjs")}`,
+              first: "./tax.cjs",
+              then: `import "./mocks.cjs";`,
+              seen: "globalThis.required",
+            },
+          ),
+        );
+      await expectFixturesToPassWith(delivery, files, 11);
     });
 
     // Until the mock patches the module, require() gets what the factory returns. The next test file gets the original.
@@ -7871,6 +7891,74 @@ describe.concurrent("a module that is mocked while a module which imports it has
     });
   });
 
+  // The loader makes the module of a CommonJS file of what require.cache has for it: of the mock, if require() got the mock
+  // before the file was fetched. Such a module goes when the mock does, whenever that is: while the file is fetched, when the
+  // loader has made the module of it, or when the graph has run. The next import loads the file, and so does the next test file.
+  test("and required by the module that mocks it, which removes the mock any number of promise jobs after the file is fetched", async () => {
+    // Holds tax.cjs until mocks.cjs has run. Hands it back then, and removes the mock as many promise jobs later as the directory says.
+    const removesLater = `
+      import { plugin } from "bun";
+      import { readFileSync } from "node:fs";
+      import { basename, dirname } from "node:path";
+      const turn = () => new Promise(resolve => setImmediate(resolve));
+      const handedBack = new Set();
+      plugin({
+        name: "hands a file back and removes its mock some promise jobs later",
+        setup(build) {
+          build.onLoad({ filter: /tax[.]cjs$/ }, ({ path }) => {
+            const file = () => ({ contents: readFileSync(path, "utf8"), loader: "js" });
+            if (handedBack.has(path)) return file();
+            handedBack.add(path);
+            return new Promise(resolve => {
+              (async () => {
+                while (!globalThis.removeMock) await turn();
+                const removeMock = globalThis.removeMock;
+                globalThis.removeMock = undefined;
+                await turn();
+                resolve(file());
+                for (let jobs = parseInt(basename(dirname(path))); jobs > 0; jobs--) await null;
+                removeMock();
+              })();
+            });
+          });
+        },
+      });
+    `;
+    const files: Record<string, string> = { "removes-later.js": removesLater };
+    for (let jobs = 0; jobs <= 10; jobs++) {
+      const name = `${jobs} jobs later`;
+      Object.assign(files, {
+        [`${name}/mocks.cjs`]: `
+          const { jest, mock } = require("bun:test");
+          ${mocks("./tax.cjs")}
+          globalThis.required = require("./tax.cjs").rate;
+          globalThis.removeMock = () => jest.unmock("./tax.cjs");
+        `,
+        [`${name}/tax.cjs`]: `${count(name)}; exports.rate = "real";`,
+        // The file is linked to what the loader had made of the module when the mock was removed.
+        [`${name}/asked.test.js`]: `
+          import "./mocks.cjs";
+          import { expect, test } from "bun:test";
+          import { rate } from "./tax.cjs";
+          test(${JSON.stringify(name)}, async () => {
+            expect(["real", "mock"]).toContain(rate);
+            expect([globalThis.required, (await import("./tax.cjs")).rate, require("./tax.cjs").rate, ${counted(name)}]).toEqual(["mock", "real", "real", 1]);
+          });
+        `,
+        [`${name}/later.test.js`]: `
+          import { expect, test } from "bun:test";
+          import { rate } from "./tax.cjs";
+          test("the next file gets the original", () =>
+            expect([rate, require("./tax.cjs").rate, ${counted(name)}]).toEqual(["real", "real", 1]));
+        `,
+      });
+    }
+    const order = Object.keys(files)
+      .filter(file => file.endsWith(".test.js"))
+      .map(file => `./${file}`);
+    await expectFixturesToPass(files, order.length, ["--preload", "./removes-later.js", ...order]);
+  });
+
   // Nothing has asked for the module if mocks.cjs runs before the only module that imports it has become a module. Then the mock
   // is all that loads: the body of the module doesn't run, and the module has the exports of the mock alone. Else the module
   // loads, and the mock patches it.
@@ -7927,7 +8015,7 @@ describe.concurrent("a module that is mocked while a module which imports it has
   const shared = (name: string, mocks: string, expected: (file: number) => string, options = {}, last = 3) => {
     const files: Record<string, string> = {};
     for (let file = 1; file <= last; file++) {
-      const fixture = asked(name, mocks, expected(file), { ...options, ranAtMost: file });
+      const fixture = asked(name, mocks, expected(file), options);
       const { [`${name}/asked.test.js`]: test, ...others } = fixture;
       Object.assign(files, others, { [`${name}/${file}.test.js`]: test });
     }
@@ -8564,6 +8652,68 @@ describe.concurrent("a module that is mocked while a module which imports it has
         .map(name => `./${name}`);
       await expectFixturesToPassWith(delivery, files, inOrder.length, ["--preload", "./preload.js", ...inOrder]);
     });
+  });
+
+  // The preload's mock is made and required while the file is fetched, so the loader makes the module of the mock: the body
+  // of the file never runs. A mock of a test file patches that module with nothing to save. The preload's mock is put back
+  // on it when the file ends.
+  test("in a preload, required by the module that mocks it: its mock is the module again after a test file has mocked the module", async () => {
+    const reads = `
+      import { expect, test } from "bun:test";
+      import { rate } from "./tax.cjs";
+      test("a file that reads the module", () =>
+        expect([globalThis.preloaded, rate, require("./tax.cjs").rate, ${counted("tax.cjs")}]).toEqual([["preload", "preload"], "preload", "preload", 0]));
+    `;
+    const files = {
+      "tax.cjs": `${count("tax.cjs")}; exports.rate = "real";`,
+      "mocks.cjs": `
+        const { mock } = require("bun:test");
+        ${mocks("./tax.cjs", "mock.module", `{ rate: "preload" }`)}
+        globalThis.hasMocked = require("./tax.cjs").rate;
+      `,
+      "setup.js": `
+        import "./mocks.cjs";
+        import { rate } from "./tax.cjs";
+        globalThis.preloaded = [globalThis.hasMocked, rate];
+      `,
+      // Holds tax.cjs until mocks.cjs has run.
+      "preload.js": `
+        import { plugin } from "bun";
+        import { readFileSync } from "node:fs";
+        plugin({
+          name: "holds a file until it is mocked",
+          setup(build) {
+            build.onLoad({ filter: /tax[.]cjs$/ }, ({ path }) => {
+              const file = () => ({ contents: readFileSync(path, "utf8"), loader: "js" });
+              if (globalThis.hasMocked) return file();
+              return (async () => {
+                while (!globalThis.hasMocked) await new Promise(resolve => setImmediate(resolve));
+                return file();
+              })();
+            });
+          },
+        });
+        await import("./setup.js");
+      `,
+      "first.test.js": `
+        import { expect, mock, test } from "bun:test";
+        import { rate } from "./tax.cjs";
+        test("the mock of the file takes the place of the preload's", async () => {
+          const before = rate;
+          mock.module("./tax.cjs", () => ({ rate: "file" }));
+          expect([before, rate, require("./tax.cjs").rate, (await import("./tax.cjs")).rate]).toEqual(["preload", "file", "file", "file"]);
+        });
+      `,
+      "second.test.js": reads,
+      "third.test.js": reads,
+    };
+    await expectFixturesToPass(files, 3, [
+      "--preload",
+      "./preload.js",
+      "./first.test.js",
+      "./second.test.js",
+      "./third.test.js",
+    ]);
   });
 
   // A preload that begins a load and doesn't wait for it leaves its mock waiting when the first test file starts. The wait ends

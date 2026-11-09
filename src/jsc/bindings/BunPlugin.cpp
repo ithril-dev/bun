@@ -3024,8 +3024,14 @@ __attribute__((minsize)) static void unmockModule(Zig::GlobalObject* globalObjec
         stopWaiting(globalObject, mock);
         mock->hasWaitedInVain = mock->isFromPreload;
         if (!mock->originalCommonJSExports) {
-            // What require() made of the mock goes, with the modules that required it, under a key of its own: under the module's key the module would go too.
-            if (loaded.commonJSModule && std::exchange(mock->wasRequiredWhileWaiting, false)) {
+            bool wasRequired = loaded.commonJSModule && std::exchange(mock->wasRequiredWhileWaiting, false);
+            // The loader has made the module's record of what require() made of the mock: the module is the mock, and goes with it once its load has settled.
+            if (std::exchange(mock->isRecordMadeOfMock, false)) {
+                evict.modules.append(specifier);
+                return;
+            }
+            // Else that goes, with the modules that required it, under a key of its own: under the module's key the module would go too.
+            if (wasRequired) {
                 JSC::JSMap* requireMap = Bun::testFileRequireMap(globalObject);
                 String madeOfMock = unwaitedModuleMockKey(specifier);
                 JSC__JSMap__set(requireMap, globalObject, JSValue::encode(jsString(vm, madeOfMock)), JSValue::encode(loaded.commonJSModule));
@@ -3035,6 +3041,9 @@ __attribute__((minsize)) static void unmockModule(Zig::GlobalObject* globalObjec
                 // Without a test file of its own it would count as a module of the preload, which is given back when the file ends.
                 globalObject->onLoadPlugins.testFileOfModule.set(madeOfMock, globalObject->onLoadPlugins.testFile);
                 evict.modules.append(madeOfMock);
+                // The loader may have been handed the file by now: it makes the module of what require.cache has then, and asks for this (Bun::moduleObjectOfRemovedMock()).
+                if (loaded.beingFetched)
+                    globalObject->onLoadPlugins.moduleObjectsOfRemovedMocks.set(specifier, std::pair { JSC::Strong<JSC::JSObject> { vm, loaded.commonJSModule }, JSC::Strong<JSC::JSObject> { vm, loaded.beingFetched } });
             }
             return;
         }
@@ -4781,6 +4790,7 @@ extern "C" [[ZIG_EXPORT(nothrow)]] __attribute__((minsize)) void JSMock__undoMod
     }
 #endif
     plugins.loadedByImportActual.clear();
+    plugins.moduleObjectsOfRemovedMocks.clear();
     ModulesToEvict evict;
     for (auto& waiting : std::exchange(plugins.waitingModuleMocks, {}))
         evict.abandonedModules.append(uncheckedDowncast<JSModuleMock>(waiting.mock.get())->specifier->tryGetValue().data);
@@ -5753,18 +5763,37 @@ __attribute__((minsize, noinline)) void patchImportsThatHaveLoaded(Zig::GlobalOb
 
 void didMakeRecordOfModuleObject(Zig::GlobalObject* globalObject, JSC::JSMap* requireMap, const JSC::Identifier& key, bool hadRun)
 {
+    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
     // A Bun.ModuleGraph has modules of its own under the same keys.
     if (requireMap != Bun::testFileRequireMap(globalObject))
         return;
     auto* mock = Zig::moduleMockWaitingFor(globalObject, key.string());
     if (!mock)
         return;
-    // A module object that the loader had to run is the file's own: what the mock had left under the key is out of require.cache.
-    if (!hadRun) {
+    // A module object that the loader had to run is the file's own: what require() had made of the mock is out of require.cache. A mock that was made while it ran has patched it.
+    if (!hadRun)
         mock->wasRequiredWhileWaiting = false;
-        mock->originalCommonJSExports.clear();
-    }
     mock->isRecordMadeOfMock = mock->wasRequiredWhileWaiting || mock->originalCommonJSExports;
+    // A record that is made of what require() made of the mock has nothing of the file: it goes once its load has settled, and the next import loads the mock, as on every other path.
+    if (mock->wasRequiredWhileWaiting)
+        RELEASE_AND_RETURN(scope, Zig::evictModulesAndTheirImporters(globalObject, Vector<String> { key.string() }));
+}
+
+__attribute__((minsize, noinline)) Bun::JSCommonJSModule* moduleObjectOfRemovedMock(Zig::GlobalObject* globalObject, JSC::JSMap* requireMap, const JSC::Identifier& key)
+{
+    auto& removed = globalObject->onLoadPlugins.moduleObjectsOfRemovedMocks;
+    // A Bun.ModuleGraph has modules of its own under the same keys.
+    if (removed.isEmpty() || requireMap != Bun::testFileRequireMap(globalObject))
+        return nullptr;
+    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
+    auto [moduleObject, fetch] = removed.take(key.string());
+    auto* entry = Bun::testFileModuleLoader(globalObject)->registryEntry(key);
+    if (!moduleObject || !entry || Zig::pendingLoadOf(globalObject, entry) != fetch.get())
+        return nullptr;
+    // The module is the mock after all, and goes once its load has settled.
+    Zig::evictModulesAndTheirImporters(globalObject, Vector<String> { key.string() });
+    RETURN_IF_EXCEPTION(scope, nullptr);
+    return uncheckedDowncast<Bun::JSCommonJSModule>(moduleObject.get());
 }
 
 void evictModulesThatHaveLoaded(Zig::GlobalObject* globalObject)
