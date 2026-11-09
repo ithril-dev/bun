@@ -7782,6 +7782,58 @@ describe.concurrent("a module that is mocked while a module which imports it has
       await expectFixturesToPassWith(delivery, files, order.length, order);
     });
 
+    // The loader makes the module of a CommonJS file of what require.cache has for it: of the mock, if require() got the mock
+    // before the file was fetched. That module is the module of its key while the mock is there.
+    if (which === "first")
+      test("and required by the module that mocks it: what is linked to the module that the loader makes of the mock", async () => {
+        // A module that is handed back after the module has loaded is linked to it too, and the module that makes the mock,
+        // which that one imports as well, runs once.
+        const late = "a module that is handed back after it has loaded";
+        // A test that takes the module out of require.cache takes it out of the registry too. What is linked to it goes with
+        // the mock all the same.
+        const deleted = "a test takes it out of require.cache";
+        const files = {
+          [`${late}/mocks.cjs`]: `
+            ${count(late)};
+            require("bun:test").mock.module("./tax.cjs", () => ({ rate: "mock " + ${counted(late)} }));
+            globalThis.required = require("./tax.cjs").rate;
+          `,
+          [`${late}/tax.cjs`]: `exports.rate = "real";`,
+          [`${late}/cart.js`]: `import "./mocks.cjs"; import { rate } from "./tax.cjs"; export const atLoad = rate; export const now = () => rate;`,
+          [`${late}/asked.test.js`]: `
+            import "./mocks.cjs";
+            import { expect, test } from "bun:test";
+            import { rate } from "./tax.cjs";
+            import { atLoad, now } from "./cart.js";
+            test(${JSON.stringify(late)}, () =>
+              expect([rate, atLoad, now(), globalThis.required, ${counted(late)}]).toEqual(["mock 1", "mock 1", "mock 1", "mock 1", 1]));
+          `,
+          [`${deleted}/mocks.cjs`]: `require("bun:test").${mocks("./tax.cjs")} require("./tax.cjs");`,
+          [`${deleted}/tax.cjs`]: `exports.rate = "real";`,
+          [`${deleted}/cart.js`]: `import { rate } from "./tax.cjs"; export const now = () => rate;`,
+          [`${deleted}/asked.test.js`]: `
+            import "./mocks.cjs";
+            import { expect, test } from "bun:test";
+            import { rate } from "./tax.cjs";
+            import { now } from "./cart.js";
+            test(${JSON.stringify(deleted)}, () => {
+              expect([rate, now()]).toEqual(["mock", "mock"]);
+              delete require.cache[require.resolve("./tax.cjs")];
+            });
+          `,
+          [`${deleted}/later.test.js`]: `
+            import { expect, test } from "bun:test";
+            import { rate } from "./tax.cjs";
+            import { now } from "./cart.js";
+            test("the next file gets the original", () => expect([rate, now()]).toEqual(["real", "real"]));
+          `,
+        };
+        const order = Object.keys(files)
+          .filter(file => file.endsWith(".test.js"))
+          .map(file => `./${file}`);
+        await expectFixturesToPassWith(delivery, files, order.length, order);
+      });
+
     // What follows is the same wherever the module was when it was mocked.
     if (which === "last") return;
 
@@ -7925,6 +7977,8 @@ describe.concurrent("a module that is mocked while a module which imports it has
       });
     `;
     const files: Record<string, string> = { "removes-later.js": removesLater };
+    // The file that comes after them all: every one of the modules is the original there.
+    const later: string[] = [];
     for (let jobs = 0; jobs <= 10; jobs++) {
       const name = `${jobs} jobs later`;
       Object.assign(files, {
@@ -7945,18 +7999,17 @@ describe.concurrent("a module that is mocked while a module which imports it has
             expect([globalThis.required, (await import("./tax.cjs")).rate, require("./tax.cjs").rate, ${counted(name)}]).toEqual(["mock", "real", "real", 1]);
           });
         `,
-        [`${name}/later.test.js`]: `
-          import { expect, test } from "bun:test";
-          import { rate } from "./tax.cjs";
-          test("the next file gets the original", () =>
-            expect([rate, require("./tax.cjs").rate, ${counted(name)}]).toEqual(["real", "real", 1]));
-        `,
       });
+      later.push(`
+        test(${JSON.stringify(name)}, async () =>
+          expect([(await import("./${name}/tax.cjs")).rate, require("./${name}/tax.cjs").rate, ${counted(name)}]).toEqual(["real", "real", 1]));
+      `);
     }
+    files["later.test.js"] = `import { expect, test } from "bun:test";\n${later.join("")}`;
     const order = Object.keys(files)
       .filter(file => file.endsWith(".test.js"))
       .map(file => `./${file}`);
-    await expectFixturesToPass(files, order.length, ["--preload", "./removes-later.js", ...order]);
+    await expectFixturesToPass(files, 22, ["--preload", "./removes-later.js", ...order]);
   });
 
   // Nothing has asked for the module if mocks.cjs runs before the only module that imports it has become a module. Then the mock

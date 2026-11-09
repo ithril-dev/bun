@@ -549,6 +549,8 @@ public:
     bool isRecordMadeOfMock { false };
     // A preload's mock, and it stopped waiting without a module to patch: it stands in place of what the preload loaded under its key.
     bool hasWaitedInVain { false };
+    // The loader made the module's record of a module object that was a mock's by then: this mock's, or one that it took the place of. What is linked to that record goes with the mock, and a preload's mock puts its values back on it.
+    bool isModuleMadeOfMock { false };
 
     static JSModuleMock* create(JSC::VM& vm, JSC::Structure* structure, JSC::JSValue factory, JSC::JSString* specifier, JSC::JSString* writtenSpecifier, ModuleMockFunction);
     static Structure* createStructure(JSC::VM& vm, JSC::JSGlobalObject* globalObject, JSC::JSValue prototype);
@@ -2488,6 +2490,8 @@ struct ModulesToEvict {
     Vector<String> patchedCommonJSModules;
     // Mocked modules whose factory was abandoned, so their pending fetch never settles.
     Vector<String> abandonedModules;
+    // Modules whose record was made of a mock that ends (JSModuleMock::isModuleMadeOfMock): what is linked to such a record goes, registered or not.
+    Vector<String> madeOfMocks;
     bool all { false };
     // With `all`: not what Vitest externalizes.
     bool exceptPackages { false };
@@ -2623,7 +2627,7 @@ __attribute__((minsize)) static void evictModulesAndTheirImporters(Zig::GlobalOb
     auto& plugins = globalObject->onLoadPlugins;
     Vector<String>& keys = evict.modules;
     keys.removeAllMatching([&](const String& key) { return plugins.modulesToEvictOnceLoaded.contains(key); });
-    if (keys.isEmpty() && evict.patchedESModules.isEmpty() && evict.patchedCommonJSModules.isEmpty() && evict.abandonedModules.isEmpty() && evict.packagesToBringBack.isEmpty() && !evict.all && !evict.isEndOfTestFile && !evict.hasLoadSettled)
+    if (keys.isEmpty() && evict.patchedESModules.isEmpty() && evict.patchedCommonJSModules.isEmpty() && evict.abandonedModules.isEmpty() && evict.madeOfMocks.isEmpty() && evict.packagesToBringBack.isEmpty() && !evict.all && !evict.isEndOfTestFile && !evict.hasLoadSettled)
         return;
 
     auto& vm = JSC::getVM(globalObject);
@@ -2693,7 +2697,7 @@ __attribute__((minsize)) static void evictModulesAndTheirImporters(Zig::GlobalOb
             auto* imported = loaded.m_module.get();
             if (auto registered = registeredKeys.find(imported); registered != registeredKeys.end())
                 addImporter(importersOf, key, registered->value);
-            else if (evict.isEndOfTestFile && imported->hasLiveExports() && plugins.testFileOfModule.get(key))
+            else if (((evict.isEndOfTestFile && imported->hasLiveExports()) || evict.madeOfMocks.contains(imported->moduleKey().string())) && plugins.testFileOfModule.get(key))
                 keys.append(key); // Linked to a mock's record that is no longer registered, e.g. after `delete require.cache[mocked]`.
         }
     }
@@ -3051,6 +3055,8 @@ __attribute__((minsize)) static void unmockModule(Zig::GlobalObject* globalObjec
     keepModuleMockOfLoadInFlight(globalObject, mock, specifier, loaded);
     if (mock->hasSetLoadedModuleAside || (mock->isOfVitest() && isInNodeModules(specifier)))
         evict.packagesToBringBack.append(specifier);
+    if (mock->isModuleMadeOfMock)
+        evict.madeOfMocks.append(specifier);
 
     JSObject* saved = mock->originalExportsOfEvictedModule ? mock->originalExportsOfEvictedModule.get() : mock->originalExports.get();
     if (auto* patched = mock->patchedNamespace.get(); patched && saved) {
@@ -4037,6 +4043,7 @@ __attribute__((minsize)) static JSObject* patchLoadedModule(Zig::GlobalObject* g
         mock->patchOrder = previous->patchOrder;
         if (JSValue exports = previous->originalCommonJSExports.get())
             mock->originalCommonJSExports.set(vm, mock, exports);
+        mock->isModuleMadeOfMock = previous->isModuleMadeOfMock;
 #if ENABLE(AOT)
         mock->compiledModuleThatNeverRan = previous->compiledModuleThatNeverRan;
         mock->testFileOfFirstLoad = previous->testFileOfFirstLoad;
@@ -4268,6 +4275,7 @@ __attribute__((minsize)) static void patchModuleOfWaitingMock(Zig::GlobalObject*
     // A record that the loader has made of a module object which was the mock's by then has nothing of the original to patch or to save.
     ModuleMockCall call { nullptr, false, loaded.staleESMEntry, true };
     call.isRecordMadeOfMock = std::exchange(mock->isRecordMadeOfMock, false) && loaded.esmNamespace && !loaded.esmNamespace->moduleRecord()->inherits<JSC::CyclicModuleRecord>();
+    mock->isModuleMadeOfMock = call.isRecordMadeOfMock;
     if (call.isRecordMadeOfMock && mock->originalCommonJSExports)
         return;
     // From here on it is a module that was loaded when it was mocked: registered once its factory has run, with the file's tests waiting for a pending one (JSMock__hasPendingModulePatches).
@@ -4876,7 +4884,7 @@ extern "C" [[ZIG_EXPORT(nothrow)]] __attribute__((minsize)) void JSMock__undoMod
                 wait(form);
         }
 #endif
-        if (!mock->originalExports && !mock->originalCommonJSExports) {
+        if (!mock->originalExports && !mock->originalCommonJSExports && !mock->isModuleMadeOfMock) {
             // Also what a mock of the file patched in place while this one waited for it: the next import loads this mock.
             evict.patchedESModules.removeAll(specifier);
             evict.patchedCommonJSModules.removeAll(specifier);
@@ -5763,7 +5771,6 @@ __attribute__((minsize, noinline)) void patchImportsThatHaveLoaded(Zig::GlobalOb
 
 void didMakeRecordOfModuleObject(Zig::GlobalObject* globalObject, JSC::JSMap* requireMap, const JSC::Identifier& key, bool hadRun)
 {
-    auto scope = DECLARE_THROW_SCOPE(JSC::getVM(globalObject));
     // A Bun.ModuleGraph has modules of its own under the same keys.
     if (requireMap != Bun::testFileRequireMap(globalObject))
         return;
@@ -5774,9 +5781,6 @@ void didMakeRecordOfModuleObject(Zig::GlobalObject* globalObject, JSC::JSMap* re
     if (!hadRun)
         mock->wasRequiredWhileWaiting = false;
     mock->isRecordMadeOfMock = mock->wasRequiredWhileWaiting || mock->originalCommonJSExports;
-    // A record that is made of what require() made of the mock has nothing of the file: it goes once its load has settled, and the next import loads the mock, as on every other path.
-    if (mock->wasRequiredWhileWaiting)
-        RELEASE_AND_RETURN(scope, Zig::evictModulesAndTheirImporters(globalObject, Vector<String> { key.string() }));
 }
 
 __attribute__((minsize, noinline)) Bun::JSCommonJSModule* moduleObjectOfRemovedMock(Zig::GlobalObject* globalObject, JSC::JSMap* requireMap, const JSC::Identifier& key)

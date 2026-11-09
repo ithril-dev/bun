@@ -1868,7 +1868,7 @@ static JSC::SourceCode commonJSModuleSyntheticSourceCode(const SourceOrigin& sou
                         moduleObject->toSyntheticSource(globalObject, moduleKey, exportNames, exportValues);
                         RETURN_IF_EXCEPTION(scope, void());
                         if (!globalObject->onLoadPlugins.moduleMocksWaitingForModule.isEmpty()) [[unlikely]]
-                            RELEASE_AND_RETURN(scope, (JSC::callRemovable<Bun::Feature::Test, JSC::RemovedFeatureStub::ReturnDefault, Bun::didMakeRecordOfModuleObject>(globalObject, requireMap, moduleKey, hadRun)));
+                            JSC::callRemovable<Bun::Feature::Test, JSC::RemovedFeatureStub::ReturnDefault, Bun::didMakeRecordOfModuleObject>(globalObject, requireMap, moduleKey, hadRun);
                     }
                 } else {
                     // require map was cleared of the entry
