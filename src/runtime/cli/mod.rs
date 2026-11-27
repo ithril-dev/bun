@@ -77,6 +77,14 @@ pub(crate) mod test {
     #[path = "ChangedFilesFilter.rs"]
     pub(crate) mod changed_files_filter;
 
+    /// The module graph of test files, for `--changed` and `--cache`.
+    #[path = "ModuleGraphScan.rs"]
+    pub(crate) mod module_graph_scan;
+
+    /// `bun test --cache`: cache directory and per-file keys.
+    #[path = "TestCache.rs"]
+    pub(crate) mod test_cache;
+
     /// `bun test --timings` / `--update-timings`: per-file duration table.
     #[path = "Timings.rs"]
     pub(crate) mod timings;

@@ -425,7 +425,7 @@ pub enum CacheEntryKind {
     Scope,
     /// `<name>/<version>...` symlinks to `Package` directories (`ExtractTarball::extract`).
     Index,
-    /// `links/`, `<hex>.git`, `@t@` (`RuntimeTranspilerCache`), `.<tmp>` staging, non-directories.
+    /// `links/`, `<hex>.git`, `@t@` (`RuntimeTranspilerCache`), `@test@` (`bun test --cache`), `.<tmp>` staging, non-directories.
     Other,
 }
 
@@ -435,7 +435,7 @@ impl CacheEntryKind {
             return CacheEntryKind::Other;
         }
         if name[0] == b'@' {
-            if in_scope || name.starts_with(b"@t@") {
+            if in_scope || name.starts_with(b"@t@") || name == b"@test@" {
                 return CacheEntryKind::Other;
             }
             return if bun_core::strings::contains_char(&name[1..], b'@') {

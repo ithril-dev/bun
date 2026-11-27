@@ -2,22 +2,15 @@
 //!
 //! 1. Ask git for the set of changed files relative to HEAD (uncommitted,
 //!    staged, and untracked) or relative to a user-supplied ref.
-//! 2. Run the bundler over every discovered test file with packages marked
-//!    external so node_modules are not entered. This produces the full parse
-//!    graph (transitive imports) without linking or emitting code.
+//! 2. Scan the module graph of every discovered test file (`ModuleGraphScan`).
 //! 3. Starting from each changed file that appears in the graph, walk the
 //!    reverse import edges to find every test entry point that can reach it.
 //!
 //! Only those test entry points are returned.
 
-use bun_bundler::mal_prelude::*;
-
 use bstr::BStr;
 
-use bun_alloc::Arena;
-use bun_ast::Index;
-use bun_bundler::{BundleV2, Transpiler};
-use bun_collections::{DynamicBitSet, StringHashMap, StringSet};
+use bun_collections::{DynamicBitSet, StringSet};
 use bun_core::strings;
 use bun_core::{self, Global, Output, ZBox, env_var, fmt as bun_fmt};
 #[cfg(not(windows))]
@@ -33,6 +26,7 @@ use bun_which::which;
 
 use crate::Command;
 use crate::api::bun_process::sync as spawn_sync;
+use crate::cli::test::module_graph_scan::{Contents, Error as ScanError, ModuleGraphScan};
 
 // `core::result::Result` is fully qualified throughout this file to avoid the
 // shadow.
@@ -44,12 +38,10 @@ pub(crate) struct Result<'a> {
     pub(crate) changed_count: usize,
     /// Number of test files before filtering.
     pub(crate) total_tests: usize,
-    /// Absolute paths of every local source file that participates in the
-    /// module graph (test entry points and everything they transitively
-    /// import, excluding node_modules). Used by `--changed --watch` to watch
-    /// files that would not otherwise be loaded when a subset of tests runs.
-    /// Owned by the caller; each element is individually allocated.
-    pub(crate) module_graph_files: Vec<Box<[u8]>>,
+    /// The module graph of every test file, unless there was no need to
+    /// scan it or the scan failed. `--changed --watch` watches its files,
+    /// which would not otherwise be loaded when a subset of tests runs.
+    pub(crate) scan: Option<ModuleGraphScan>,
 }
 
 /// Filter `test_files` in place to only the entries whose module graph
@@ -61,6 +53,7 @@ pub(crate) fn filter<'a>(
     vm: &VirtualMachine,
     test_files: &'a mut [Interned],
     changed_since: &[u8],
+    contents: Contents,
 ) -> core::result::Result<Result<'a>, crate::Error> {
     let top_level_dir: &[u8] = bun_resolver::fs::FileSystem::get().top_level_dir();
 
@@ -96,7 +89,7 @@ pub(crate) fn filter<'a>(
             test_files: &mut test_files[0..0],
             changed_count: changed_files.count(),
             total_tests: 0,
-            module_graph_files: Vec::new(),
+            scan: None,
         });
     }
 
@@ -108,65 +101,26 @@ pub(crate) fn filter<'a>(
             test_files: &mut test_files[0..0],
             changed_count: 0,
             total_tests: total,
-            module_graph_files: Vec::new(),
+            scan: None,
         });
     }
 
-    // Convert the interned-path list to []const []const u8 for the bundler.
     let entry_points: Vec<&[u8]> = test_files.iter().map(|p| p.as_bytes()).collect();
 
-    // Build a dedicated transpiler for scanning. We do not reuse the VM's
-    // transpiler because BundleV2.init takes ownership of the allocator and
-    // log, and we want the runtime transpiler left untouched for actually
-    // executing tests afterward.
-    let arena: &'static Arena = crate::cli::cli_arena();
-    let log: &'static mut bun_ast::Log = arena.alloc(bun_ast::Log::new());
-
-    let mut scan_transpiler =
-        match Transpiler::init(arena, log, ctx.args.clone(), Some(vm.transpiler.get().env)) {
-            Ok(t) => t,
-            Err(err) => {
-                Output::err_generic(
-                    "Failed to initialize module graph scanner for --changed: {s}",
-                    (err.name(),),
-                );
-                Global::exit(1);
-            }
-        };
-    scan_transpiler.options.target = bun_ast::Target::Bun;
-    // Do not follow bare specifiers into node_modules; changes there are not
-    // considered local edits.
-    scan_transpiler.options.packages = bun_bundler::options::PackagesOption::External;
-    // The module graph scan is best-effort. A test file that imports
-    // something unresolved should still be considered, not abort --changed.
-    scan_transpiler.options.ignore_module_resolution_errors = true;
-    scan_transpiler.options.output_dir = Box::default();
-    scan_transpiler.options.tree_shaking = false;
-    scan_transpiler.configure_linker();
-    let _ = scan_transpiler.configure_defines();
-    // `Transpiler::init` already projected resolver.opts, so sync only the
-    // fields we changed above.
-    scan_transpiler.resolver.opts.target = scan_transpiler.options.target;
-    scan_transpiler.resolver.opts.packages = bun_resolver::options::Packages::External;
-    scan_transpiler.resolver.opts.output_dir = Box::default();
-    scan_transpiler.resolver.env_loader = core::ptr::NonNull::new(scan_transpiler.env);
-
-    // Stack-owned Mini loop so its tasks/concurrent_tasks queues drop at
-    // scope exit; the arena bulk-free skips Drop.
-    let event_loop = bun_event_loop::AnyEventLoop::init();
-
-    let bundle = match BundleV2::scan_module_graph_from_cli(
-        &mut scan_transpiler,
-        arena,
-        Some(core::ptr::NonNull::from(&event_loop)),
-        &entry_points,
-    ) {
-        Ok(b) => b,
-        Err(err) => {
+    let scan = match ModuleGraphScan::run(ctx, vm, &entry_points, contents) {
+        Ok(scan) => scan,
+        Err(ScanError::Init(name)) => {
+            Output::err_generic(
+                "Failed to initialize module graph scanner for --changed: {s}",
+                (name,),
+            );
+            Global::exit(1);
+        }
+        Err(ScanError::Graph(name)) => {
             // Fall back to running every test rather than aborting the run.
             bun_core::warn!(
                 "--changed: failed to build module graph ({}); running all tests",
-                err.name()
+                name
             );
             Output::flush();
             let total = test_files.len();
@@ -174,86 +128,25 @@ pub(crate) fn filter<'a>(
                 test_files,
                 changed_count: changed_files.count(),
                 total_tests: total,
-                module_graph_files: Vec::new(),
+                scan: None,
             });
         }
     };
 
-    let sources = bundle.graph.input_files.items_source();
-    let import_records = bundle.graph.ast.items_import_records();
-
-    // Map absolute source path -> source index for paths that participate in
-    // the graph. This lets us look up changed-file paths quickly.
-    let mut path_to_index: StringHashMap<u32> = StringHashMap::new();
-    path_to_index.reserve(sources.len());
-
-    // Reverse graph: for each source index, the list of source indexes that
-    // import it. Built once, then used for a backward BFS from every changed
-    // file.
-    let mut importers: Vec<Vec<u32>> = vec![Vec::new(); sources.len()];
-
-    // Reserve once so the dupe+append below cannot leak a duped path if the
-    // list ever needed to grow and failed.
-    let mut graph_files: Vec<Box<[u8]>> = Vec::with_capacity(sources.len());
-
-    for (idx, source) in sources.iter().enumerate() {
-        let index = Index::init(u32::try_from(idx).unwrap());
-        if index.is_runtime() {
-            continue;
-        }
-        let path_text: &[u8] = source.path.text;
-        if path_text.is_empty() {
-            continue;
-        }
-        // Only record real on-disk files (the bundler reserves a few
-        // virtual slots whose namespace is not "file").
-        if !source.path.is_file() {
-            continue;
-        }
-        // All scanned entry points are absolute, and the resolver emits
-        // absolute file paths as well.
-        let first = bun_core::handle_oom(path_to_index.get_or_put(path_text));
-        if first.found_existing {
-            // One file under two `with { type }` loaders is two modules. An entry point is enqueued first.
-            continue;
-        }
-        *first.value_ptr = u32::try_from(idx).unwrap();
-        // Copy out of the bundler's arena so the caller can use these paths
-        // after the BundleV2 heap is gone.
-        graph_files.push(Box::<[u8]>::from(path_text));
-    }
-
-    for (idx, records) in import_records.iter().enumerate() {
-        let importer = u32::try_from(idx).unwrap();
-        for record in records.as_slice() {
-            let dep = record.source_index;
-            if !dep.is_valid() || dep.is_runtime() {
-                continue;
-            }
-            if dep.get() as usize >= sources.len() {
-                continue;
-            }
-            importers[dep.get() as usize].push(importer);
-        }
-    }
-
-    // Map the original test_files slot -> bundler source index. An entry
-    // point that failed to resolve is skipped by enqueueEntryPoints, so
-    // match by absolute path via path_to_index rather than by position.
-    let mut slot_to_source: Vec<Option<u32>> = vec![None; test_files.len()];
-    debug_assert_eq!(test_files.len(), slot_to_source.len());
-    for (tf, out) in test_files.iter().zip(slot_to_source.iter_mut()) {
-        *out = path_to_index.get(tf.as_bytes()).copied();
-    }
+    // Reverse graph, used for a backward BFS from every changed file.
+    let importers = scan.importers();
 
     // BFS backward from every changed file that participates in the graph.
-    let mut affected = bun_core::handle_oom(DynamicBitSet::init_empty(sources.len()));
+    let mut affected = bun_core::handle_oom(DynamicBitSet::init_empty(scan.len()));
     let mut queue: Vec<u32> = Vec::new();
 
-    for (idx, source) in sources.iter().enumerate() {
-        if source.path.is_file() && changed_files.contains(source.path.text) {
-            affected.set(idx);
-            queue.push(u32::try_from(idx).unwrap());
+    for idx in 0..u32::try_from(scan.len()).unwrap() {
+        if scan
+            .file(idx)
+            .is_some_and(|path| changed_files.contains(path))
+        {
+            affected.set(idx as usize);
+            queue.push(idx);
         }
     }
 
@@ -271,14 +164,13 @@ pub(crate) fn filter<'a>(
     // affected, or (b) the test file itself is in the changed set (covers
     // test files that failed to enter the graph for any reason).
     let mut write: usize = 0;
-    // reshaped for borrowck — capture len before re-borrowing test_files
     let total = test_files.len();
-    debug_assert_eq!(test_files.len(), slot_to_source.len());
     for i in 0..total {
         let tf = test_files[i];
-        let maybe_source = slot_to_source[i];
         let keep = changed_files.contains(tf.as_bytes())
-            || maybe_source.is_some_and(|src| affected.is_set(src as usize));
+            || scan
+                .index_of(tf.as_bytes())
+                .is_some_and(|src| affected.is_set(src as usize));
 
         if keep {
             test_files[write] = tf;
@@ -286,17 +178,11 @@ pub(crate) fn filter<'a>(
         }
     }
 
-    // `to_ast()` materializes `Vec<Symbol>` / `Vec<Part>` / `Vec<ImportRecord>` on the
-    // global heap and the slab-only `MultiArrayList` drop never frees them, so
-    // release the graph columns and the bundler-owned worker pool now that
-    // everything needed has been copied out above.
-    drop(bundle);
-
     Ok(Result {
         test_files: &mut test_files[0..write],
         changed_count: changed_files.count(),
         total_tests: total,
-        module_graph_files: graph_files,
+        scan: Some(scan),
     })
 }
 

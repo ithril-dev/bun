@@ -99,6 +99,8 @@ new!(pub BUN_DEBUG_QUIET_LOGS: boolean, "BUN_DEBUG_QUIET_LOGS", {});
 // Testing hook for `bun build --compile`, debug builds only: lowers the 4 GiB
 // size limit of the embedded module graph (`StandaloneModuleGraph::to_bytes`)
 // so a test can reach it without a 4 GiB input.
+// Testing hook for `bun test --cache`: prints the cache directory and each test file's cache key to stderr.
+new!(pub BUN_DEBUG_TEST_CACHE: boolean, "BUN_DEBUG_TEST_CACHE", { default: false });
 new!(pub BUN_DEBUG_TEST_STANDALONE_GRAPH_MAX_BYTES: unsigned, "BUN_DEBUG_TEST_STANDALONE_GRAPH_MAX_BYTES", {});
 // Testing hook for `bun build --compile --aot --trim`: the build also writes, under this name, the executable that the
 // same command line makes without `--trim`, so a test that holds the two against each other compiles its program once.
@@ -163,6 +165,8 @@ platform_specific_new!(pub LIBRARY_PATH: string, posix = "LIBRARY_PATH", windows
 // Drain the event loop after a file's tests finish so node-style
 // `process.on('exit')` checks (e.g. common.mustCall) see completed async work.
 // Opt-in for the vendored node:test suite and run() children.
+// Where `bun test --cache` keeps results. Empty or "0" turns the cache off.
+new!(pub BUN_TEST_CACHE_DIR: string, "BUN_TEST_CACHE_DIR", {});
 new!(pub BUN_TEST_DRAIN_EVENT_LOOP: boolean, "BUN_TEST_DRAIN_EVENT_LOOP", { default: false });
 new!(pub BUN_TMPDIR: string, "BUN_TMPDIR", {});
 new!(pub BUN_WATCHER_TRACE: string, "BUN_WATCHER_TRACE", {});

@@ -713,6 +713,14 @@ impl<'a> Parser<'a, '_> {
 
                 let mut randomize_from_config: Option<bool> = None;
 
+                if let Some(expr) = test.get(b"cache") {
+                    self.expect(&expr, ExprTag::EBoolean)?;
+                    // --cache and --no-cache are parsed first and win.
+                    if self.ctx.test_options.cache.is_none() {
+                        self.ctx.test_options.cache = expr.as_bool();
+                    }
+                }
+
                 if let Some(expr) = test.get(b"randomize") {
                     self.expect(&expr, ExprTag::EBoolean)?;
                     randomize_from_config = expr.as_bool();

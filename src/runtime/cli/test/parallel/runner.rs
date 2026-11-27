@@ -244,9 +244,13 @@ fn make_schedule(
 
 /// The strings live in the CLI arena.
 #[derive(Default)]
-struct Argv(Vec<Option<CStrRef<'static>>>);
+pub(crate) struct Argv(Vec<Option<CStrRef<'static>>>);
 
 impl Argv {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &[u8]> {
+        self.0.iter().flatten().map(|arg| arg.to_cstr().to_bytes())
+    }
+
     fn push(&mut self, arg: &[u8]) {
         self.0.push(Some(crate::cli::cli_dupe_z(arg)));
     }
@@ -274,7 +278,8 @@ impl Argv {
 }
 
 /// Build the argv used for every worker (re)spawn. Forwards every `bun test`
-/// flag that affects how tests *execute inside* a worker, plus `--dots` and
+/// flag that affects how tests *execute inside* a worker (`execution_flags`),
+/// plus `--dots` and
 /// `--only-failures` since the worker formats result lines and the coordinator
 /// prints them verbatim. `--reporter=junit` is forwarded (without the outfile)
 /// so workers attach the per-test detail the coordinator's JunitReporter
@@ -283,12 +288,7 @@ impl Argv {
 /// `--pass-with-no-tests`, `--parallel` itself — are intentionally not
 /// forwarded.
 fn build_worker_argv(ctx: &Command::ContextData) -> crate::Result<Argv> {
-    use bun_core::CodeGenerationFromStrings as CodeGeneration;
-    let (opts, args, runtime) = (&ctx.test_options, &ctx.args, &ctx.runtime_options);
-    let unless_zero = |count: u32| (count > 0).then_some(count);
-    fn unless_empty(value: &[u8]) -> Option<&[u8]> {
-        (!value.is_empty()).then_some(value)
-    }
+    let (opts, runtime) = (&ctx.test_options, &ctx.runtime_options);
 
     let mut argv = Argv::default();
     let exe = bun_core::self_exe_path().map_err(|_| crate::Error::SelfExePathFailed)?;
@@ -297,26 +297,11 @@ fn build_worker_argv(ctx: &Command::ContextData) -> crate::Result<Argv> {
     argv.push(b"--test-worker");
     // Not everything in the file has a flag below.
     argv.option("--config", opts.config_file.as_deref().map(BStr::new));
-    argv.push(match (opts.isolate_modules, opts.isolate) {
-        (true, _) => b"--isolate=modules",
-        (false, true) => b"--isolate",
-        (false, false) => b"--no-isolate",
-    });
-    argv.option("--timeout", Some(opts.default_timeout_ms));
-    argv.flag("--todo", opts.run_todo);
-    argv.flag("--only", opts.only);
+    argv.0.append(&mut execution_flags(ctx).0);
     argv.flag("--dots", opts.reporters.dots);
     argv.flag("--only-failures", opts.reporters.only_failures);
     argv.flag("--reporter=junit", opts.reporters.junit);
     argv.flag("--update-snapshots", opts.update_snapshots);
-    argv.flag("--concurrent", opts.concurrent);
-    argv.flag("--randomize", opts.randomize);
-    argv.option("--seed", opts.seed);
-    // No `--bail`: the coordinator counts the failures.
-    argv.option("--rerun-each", unless_zero(opts.repeat_count));
-    argv.option("--retry", unless_zero(opts.retry));
-    argv.option("--max-concurrency", Some(opts.max_concurrency));
-    argv.pairs("-t", opts.test_filter_pattern.as_deref());
     // No `--cpu-prof-name` or `--heap-prof-name`: every worker writes a profile, and the default names have the pid in them.
     if runtime.cpu_prof.enabled {
         argv.flag("--cpu-prof", runtime.cpu_prof.json_format);
@@ -329,6 +314,46 @@ fn build_worker_argv(ctx: &Command::ContextData) -> crate::Result<Argv> {
         argv.flag("--heap-prof", !runtime.heap_prof.text_format);
         argv.pairs("--heap-prof-dir", unless_empty(runtime.heap_prof.dir));
     }
+    argv.flag("--aot-checked=-", crate::cli::run_compiled::is_checked());
+    if let Some(flag) = crate::cli::run_compiled::graph_flag_of_test_worker() {
+        argv.push(&flag);
+    }
+    argv.flag("--coverage", opts.coverage.enabled);
+    Ok(argv)
+}
+
+fn unless_empty(value: &[u8]) -> Option<&[u8]> {
+    (!value.is_empty()).then_some(value)
+}
+
+/// The flags that change what a test file does when it runs, and so whether it passes. A worker of
+/// `--parallel` gets them, and they are part of the key of a file's cached result
+/// (`TestCache::global_key`): a flag added here is in both.
+///
+/// The key is the same wherever the project is, so it makes the one absolute path here,
+/// `--tsconfig-override`, relative. Another flag whose value Bun makes absolute needs the same.
+pub(crate) fn execution_flags(ctx: &Command::ContextData) -> Argv {
+    use bun_core::CodeGenerationFromStrings as CodeGeneration;
+    let (opts, args, runtime) = (&ctx.test_options, &ctx.args, &ctx.runtime_options);
+    let unless_zero = |count: u32| (count > 0).then_some(count);
+
+    let mut argv = Argv::default();
+    argv.push(match (opts.isolate_modules, opts.isolate) {
+        (true, _) => b"--isolate=modules",
+        (false, true) => b"--isolate",
+        (false, false) => b"--no-isolate",
+    });
+    argv.option("--timeout", Some(opts.default_timeout_ms));
+    argv.flag("--todo", opts.run_todo);
+    argv.flag("--only", opts.only);
+    argv.flag("--concurrent", opts.concurrent);
+    argv.flag("--randomize", opts.randomize);
+    argv.option("--seed", opts.seed);
+    // No `--bail`: the coordinator counts the failures.
+    argv.option("--rerun-each", unless_zero(opts.repeat_count));
+    argv.option("--retry", unless_zero(opts.retry));
+    argv.option("--max-concurrency", Some(opts.max_concurrency));
+    argv.pairs("-t", opts.test_filter_pattern.as_deref());
     argv.pairs("--preload", ctx.preloads.iter().map(|it| &**it));
     if let Some(define) = &args.define {
         debug_assert_eq!(define.keys.len(), define.values.len());
@@ -357,10 +382,6 @@ fn build_worker_argv(ctx: &Command::ContextData) -> crate::Result<Argv> {
         argv.pairs(name, values.iter().map(|it| &**it));
     }
     argv.flag("--preserve-symlinks", args.preserve_symlinks == Some(true));
-    argv.flag("--aot-checked=-", crate::cli::run_compiled::is_checked());
-    if let Some(flag) = crate::cli::run_compiled::graph_flag_of_test_worker() {
-        argv.push(&flag);
-    }
     argv.flag("--smol", runtime.smol);
     argv.flag(
         "--experimental-http2-fetch",
@@ -395,12 +416,11 @@ fn build_worker_argv(ctx: &Command::ContextData) -> crate::Result<Argv> {
         argv.option("--jsx-runtime", Some(jsx_runtime_tag_name(jsx.runtime)));
         argv.flag("--jsx-side-effects", jsx.side_effects);
     }
-    argv.flag("--coverage", opts.coverage.enabled);
     argv.option("--environment", opts.environment.map(|it| it.name()));
     argv.option("--globals", opts.globals.map(|it| it.name()));
     // Each worker reads `include` and `exclude` from bunfig.toml itself.
     argv.flag("--react-compiler", opts.react_compiler.is_some());
-    Ok(argv)
+    argv
 }
 
 /// Local shim for `@tagName(jsx.runtime)`.

@@ -970,6 +970,12 @@ pub(crate) const TEST_ONLY_PARAMS: &[ParamType] = &[
         "--changed <STR>?                 Only run test files affected by changed files according to git. Optionally pass a commit or branch to compare against."
     ),
     parse_param!(
+        "--cache                          Skip test files that passed before and whose inputs (the file, the modules it imports, flags) have not changed since."
+    ),
+    parse_param!(
+        "--no-cache                       Run every test file, even with 'cache = true' in bunfig.toml."
+    ),
+    parse_param!(
         "--isolate <STR>?                 Run each test file in a fresh global object. Leaked handles from one file cannot affect another. \"modules\": keep the global object and load each file's modules afresh (faster; files can see each other's changes to globals)."
     ),
     parse_param!(
@@ -2323,6 +2329,11 @@ fn parse_test_command_options(args: &clap::Args<clap::Help>, ctx: Context<'_>) {
     }
     if let Some(since) = args.option(b"--changed") {
         ctx.test_options.changed = Some(since.into());
+    }
+    if args.flag(b"--no-cache") {
+        ctx.test_options.cache = Some(false);
+    } else if args.flag(b"--cache") {
+        ctx.test_options.cache = Some(true);
     }
     if let Some(shard) = args.option(b"--shard") {
         let Some(sep) = strings::index_of_char(shard, b'/') else {

@@ -613,21 +613,31 @@ impl RuntimeTranspilerCache {
             return Some(Path::from(dir));
         }
 
+        Self::global_cache_subdir(b"@t@")
+    }
+
+    /// `name` in the user's cache directory for Bun. `None`: there is no home directory.
+    pub fn global_cache_subdir(name: &[u8]) -> Option<Path> {
         let top = FileSystem::get().top_level_dir();
 
         let below = |dir: &[u8], subdir: &[u8]| {
-            Path::resolve(&[top, &bun_paths::portable::from_portable_rooted(dir), subdir])
+            Path::resolve(&[
+                top,
+                &bun_paths::portable::from_portable_rooted(dir),
+                subdir,
+                name,
+            ])
         };
 
         if let Some(dir) = env_var::XDG_CACHE_HOME.get() {
-            return Some(below(dir, b"bun/@t@"));
+            return Some(below(dir, b"bun"));
         }
 
         // macOS uses ~/Library/Caches, not the install cache.
         let cache_subdir: &[u8] = if cfg!(target_os = "macos") {
-            b"Library/Caches/bun/@t@"
+            b"Library/Caches/bun"
         } else {
-            b".bun/install/cache/@t@"
+            b".bun/install/cache"
         };
         Some(below(env_var::HOME.get()?, cache_subdir))
     }

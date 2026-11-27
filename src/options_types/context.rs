@@ -467,6 +467,8 @@ pub struct TestOptions {
     pub concurrent: bool,
     pub randomize: bool,
     pub seed: Option<u32>,
+    /// Neither `--seed` nor `[test] seed` gave `seed`: `bun test` drew it.
+    pub seed_is_drawn: bool,
     pub concurrent_test_glob: Option<Vec<Box<[u8]>>>,
     pub bail: u32,
     pub coverage: CodeCoverageOptions,
@@ -508,6 +510,8 @@ pub struct TestOptions {
     /// and only every Nth file (starting from M-1) is run. index is
     /// 1-based; both are validated at parse time so `1 <= index <= count`.
     pub shard: Option<Shard>,
+    /// `--cache` / `--no-cache`, else `[test] cache`. `None`: neither said.
+    pub cache: Option<bool>,
     /// `bun test --timings=<path>...`: per-file durations (ms), merged across files; the first is where `--update-timings` writes.
     pub timings_files: Vec<Box<[u8]>>,
     /// `bun test --update-timings`: merge this run's measured per-file durations into `timings_file`.
@@ -654,6 +658,8 @@ impl Default for TestOptions {
             parallel_delay_ms: None,
             test_worker: false,
             changed: None,
+            cache: None,
+            seed_is_drawn: false,
             shard: None,
             timings_files: Vec::new(),
             update_timings: false,

@@ -5,8 +5,10 @@ use bun_io::Write as _;
 use crate::cli::Command;
 use crate::cli::run_compiled;
 use crate::cli::test::changed_files_filter as ChangedFilesFilter;
+use crate::cli::test::module_graph_scan::{Contents as ScanContents, ModuleGraphScan};
 use crate::cli::test::parallel::runner as ParallelRunner;
 use crate::cli::test::scanner::{self, Scanner};
+use crate::cli::test::test_cache as TestCache;
 use crate::cli::test::timings::Timings;
 use bun_collections::BoundedArray;
 use bun_core::{self as bun, Global, Output, env_var, fmt as bun_fmt};
@@ -2661,6 +2663,7 @@ impl TestCommand {
         // Persist the chosen seed so --parallel forwards it to every worker;
         // otherwise each worker would draw its own and the printed --seed=N
         // would not reproduce the run.
+        ctx.test_options.seed_is_drawn = ctx.test_options.seed.is_none();
         ctx.test_options.seed = Some(seed);
         // `DefaultPrng` is `Copy`, so pass the prng by value to TestRunner
         // and keep a local copy for shuffling.
@@ -2985,7 +2988,7 @@ impl TestCommand {
         // and the run exits 0 — an empty shard or an unchanged tree
         // is not a misconfiguration.
         let mut pass_with_no_tests_from_filter = false;
-        let mut changed_module_graph_files: Vec<Box<[u8]>> = Vec::new();
+        let mut changed_scan: Option<ModuleGraphScan> = None;
         // Defer free handled by Drop.
         let mut test_files: &mut [Interned] = if let Some(changed_since) = &ctx.test_options.changed
         {
@@ -3001,6 +3004,11 @@ impl TestCommand {
                     vm,
                     &mut all_test_files[..],
                     changed_since,
+                    if TestCache::is_enabled(ctx) {
+                        ScanContents::Hash
+                    } else {
+                        ScanContents::Ignore
+                    },
                 ) {
                     Ok(r) => r,
                     Err(err) => {
@@ -3008,7 +3016,7 @@ impl TestCommand {
                         Global::exit(1);
                     }
                 };
-                changed_module_graph_files = result.module_graph_files;
+                changed_scan = result.scan;
                 if result.test_files.is_empty() && result.changed_count == 0 {
                     pretty_error!("<r><d>--changed:<r> no changed files, nothing to run\n");
                     pass_with_no_tests_from_filter = true;
@@ -3152,6 +3160,10 @@ impl TestCommand {
             vm.run_with_api_lock(|| Self::run_event_loop_for_watch(vm));
         }
 
+        if TestCache::is_enabled(ctx) && !test_files.is_empty() {
+            let _ = TestCache::compute_keys(&ctx, vm, changed_scan.as_ref(), test_files);
+        }
+
         let mut coverage_options: CodeCoverageOptions = ctx.test_options.coverage.clone();
         let mut ran_parallel = false;
 
@@ -3209,8 +3221,11 @@ impl TestCommand {
         // which the transpiler never touches. The test harness syncs on the
         // "Ran N tests" summary (printed after this), so seeding completes
         // before the next file edit.
-        if ctx.test_options.changed.is_some() && vm.is_watcher_enabled() {
-            for path in &changed_module_graph_files {
+        if ctx.test_options.changed.is_some()
+            && vm.is_watcher_enabled()
+            && let Some(scan) = &changed_scan
+        {
+            for path in scan.module_graph_files() {
                 vm.add_to_watcher_if_needed(path);
             }
         }

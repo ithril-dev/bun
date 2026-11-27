@@ -1,0 +1,220 @@
+//! The module graph of a set of test files: the bundler parses every entry
+//! point and its transitive local imports (packages are external, so
+//! node_modules is not entered) without linking or emitting code, and the
+//! graph is copied out of it.
+//!
+//! `bun test --changed` walks it backward from the changed files, and
+//! `bun test --cache` walks it forward from each test file.
+
+use bun_bundler::mal_prelude::*;
+
+use bun_alloc::Arena;
+use bun_bundler::{BundleV2, Transpiler};
+use bun_collections::StringHashMap;
+use bun_jsc::virtual_machine::VirtualMachine;
+use bun_sha_hmac::SHA256;
+use bun_sys as sys;
+
+use crate::Command;
+
+pub(crate) type ContentHash = [u8; SHA256::DIGEST];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Contents {
+    Ignore,
+    /// Hash the contents of every local file.
+    Hash,
+}
+
+pub(crate) enum Error {
+    /// The transpiler that scans could not be set up.
+    Init(&'static str),
+    Graph(&'static str),
+}
+
+pub(crate) struct ModuleGraphScan {
+    /// By source index: the absolute path of a local file, `None` for the
+    /// slots that are not one (the runtime, virtual modules).
+    files: Vec<Option<Box<[u8]>>>,
+    /// One file under two `with { type }` loaders is two source indexes; this has the first.
+    path_to_index: StringHashMap<u32>,
+    /// By source index: the source indexes it imports.
+    imports: Vec<Vec<u32>>,
+    /// By source index, and empty with `Contents::Ignore`. `None`: not a local file, or it could not be read.
+    content_hashes: Vec<Option<ContentHash>>,
+}
+
+impl ModuleGraphScan {
+    /// `entry_points` are absolute paths.
+    #[optimize(size)]
+    pub(crate) fn run(
+        ctx: &Command::Context,
+        vm: &VirtualMachine,
+        entry_points: &[&[u8]],
+        contents: Contents,
+    ) -> Result<ModuleGraphScan, Error> {
+        // Build a dedicated transpiler for scanning. We do not reuse the VM's
+        // transpiler because BundleV2.init takes ownership of the allocator and
+        // log, and we want the runtime transpiler left untouched for actually
+        // executing tests afterward.
+        let arena: &'static Arena = crate::cli::cli_arena();
+        let log: &'static mut bun_ast::Log = arena.alloc(bun_ast::Log::new());
+
+        let mut scan_transpiler =
+            Transpiler::init(arena, log, ctx.args.clone(), Some(vm.transpiler.get().env))
+                .map_err(|err| Error::Init(err.name()))?;
+        scan_transpiler.options.target = bun_ast::Target::Bun;
+        // Do not follow bare specifiers into node_modules; changes there are not
+        // considered local edits.
+        scan_transpiler.options.packages = bun_bundler::options::PackagesOption::External;
+        // The module graph scan is best-effort. A test file that imports
+        // something unresolved should still be considered, not abort the scan.
+        scan_transpiler.options.ignore_module_resolution_errors = true;
+        scan_transpiler.options.output_dir = Box::default();
+        scan_transpiler.options.tree_shaking = false;
+        scan_transpiler.configure_linker();
+        let _ = scan_transpiler.configure_defines();
+        // `Transpiler::init` already projected resolver.opts, so sync only the
+        // fields we changed above.
+        scan_transpiler.resolver.opts.target = scan_transpiler.options.target;
+        scan_transpiler.resolver.opts.packages = bun_resolver::options::Packages::External;
+        scan_transpiler.resolver.opts.output_dir = Box::default();
+        scan_transpiler.resolver.env_loader = core::ptr::NonNull::new(scan_transpiler.env);
+
+        // Stack-owned Mini loop so its tasks/concurrent_tasks queues drop at
+        // scope exit; the arena bulk-free skips Drop.
+        let event_loop = bun_event_loop::AnyEventLoop::init();
+
+        let bundle = BundleV2::scan_module_graph_from_cli(
+            &mut scan_transpiler,
+            arena,
+            Some(core::ptr::NonNull::from(&event_loop)),
+            entry_points,
+        )
+        .map_err(|err| Error::Graph(err.name()))?;
+
+        let sources = bundle.graph.input_files.items_source();
+        let import_records = bundle.graph.ast.items_import_records();
+
+        let mut scan = ModuleGraphScan {
+            files: Vec::with_capacity(sources.len()),
+            path_to_index: StringHashMap::new(),
+            imports: vec![Vec::new(); sources.len()],
+            content_hashes: Vec::new(),
+        };
+        scan.path_to_index.reserve(sources.len());
+        if contents == Contents::Hash {
+            scan.content_hashes.reserve(sources.len());
+        }
+
+        for (idx, source) in sources.iter().enumerate() {
+            let index = bun_ast::Index::init(u32::try_from(idx).unwrap());
+            let path_text: &[u8] = source.path.text;
+            // Only record real on-disk files (the bundler reserves a few
+            // virtual slots whose namespace is not "file").
+            let is_local_file =
+                !index.is_runtime() && !path_text.is_empty() && source.path.is_file();
+            if !is_local_file {
+                scan.files.push(None);
+                if contents == Contents::Hash {
+                    scan.content_hashes.push(None);
+                }
+                continue;
+            }
+            // All scanned entry points are absolute, and the resolver emits
+            // absolute file paths as well.
+            let first = bun_core::handle_oom(scan.path_to_index.get_or_put(path_text));
+            if !first.found_existing {
+                // An entry point is enqueued first.
+                *first.value_ptr = u32::try_from(idx).unwrap();
+            }
+            // Copy out of the bundler's arena so the caller can use these paths
+            // after the BundleV2 heap is gone.
+            scan.files.push(Some(Box::<[u8]>::from(path_text)));
+            if contents == Contents::Hash {
+                scan.content_hashes
+                    .push(hash_contents(path_text, &source.contents));
+            }
+        }
+
+        for (idx, records) in import_records.iter().enumerate() {
+            for record in records.as_slice() {
+                let dep = record.source_index;
+                if !dep.is_valid() || dep.is_runtime() {
+                    continue;
+                }
+                if dep.get() as usize >= sources.len() {
+                    continue;
+                }
+                scan.imports[idx].push(dep.get());
+            }
+        }
+
+        // `to_ast()` materializes `Vec<Symbol>` / `Vec<Part>` / `Vec<ImportRecord>` on the
+        // global heap and the slab-only `MultiArrayList` drop never frees them, so
+        // release the graph columns and the bundler-owned worker pool now that
+        // everything needed has been copied out above.
+        drop(bundle);
+
+        Ok(scan)
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.files.len()
+    }
+
+    /// The absolute path of a local file.
+    pub(crate) fn file(&self, index: u32) -> Option<&[u8]> {
+        self.files[index as usize].as_deref()
+    }
+
+    /// An entry point that failed to resolve is not in the graph, so entry
+    /// points are matched by absolute path rather than by position.
+    pub(crate) fn index_of(&self, path: &[u8]) -> Option<u32> {
+        self.path_to_index.get(path).copied()
+    }
+
+    pub(crate) fn imports(&self, index: u32) -> &[u32] {
+        &self.imports[index as usize]
+    }
+
+    /// `None`: not a local file, it could not be read, or the scan ran with `Contents::Ignore`.
+    pub(crate) fn content_hash(&self, index: u32) -> Option<&ContentHash> {
+        self.content_hashes.get(index as usize)?.as_ref()
+    }
+
+    /// By source index: the source indexes that import it.
+    pub(crate) fn importers(&self) -> Vec<Vec<u32>> {
+        let mut importers: Vec<Vec<u32>> = vec![Vec::new(); self.imports.len()];
+        for (importer, deps) in self.imports.iter().enumerate() {
+            for &dep in deps {
+                importers[dep as usize].push(u32::try_from(importer).unwrap());
+            }
+        }
+        importers
+    }
+
+    /// Absolute paths of every local source file that participates in the
+    /// module graph (the entry points and everything they transitively
+    /// import, excluding node_modules), each once.
+    pub(crate) fn module_graph_files(&self) -> impl Iterator<Item = &[u8]> {
+        self.files.iter().enumerate().filter_map(|(idx, file)| {
+            let path = file.as_deref()?;
+            (self.index_of(path) == Some(u32::try_from(idx).unwrap())).then_some(path)
+        })
+    }
+}
+
+/// The graph has the contents of what was parsed. A file that failed to parse,
+/// or that the parser found empty, is left without them, so it is read here:
+/// two files that fail differently must not hash the same.
+fn hash_contents(path: &[u8], scanned: &[u8]) -> Option<ContentHash> {
+    let mut hash: ContentHash = [0; SHA256::DIGEST];
+    if !scanned.is_empty() {
+        SHA256::hash(scanned, &mut hash);
+        return Some(hash);
+    }
+    let contents = sys::File::read_from(sys::Fd::cwd(), path).ok()?;
+    SHA256::hash(&contents, &mut hash);
+    Some(hash)
+}
