@@ -921,7 +921,7 @@ impl<'a> Resolver<'a> {
     }
 
     pub(crate) fn is_external_pattern(&self, import_path: &[u8]) -> bool {
-        if self.opts.packages == options::Packages::External && is_package_path(import_path) {
+        if self.opts.packages != options::Packages::Bundle && is_package_path(import_path) {
             return true;
         }
         self.matches_user_external_pattern(import_path)
@@ -1433,6 +1433,28 @@ impl<'a> Resolver<'a> {
                     jsx: this.opts.jsx.clone(),
                     ..Default::default()
                 });
+            }
+        }
+
+        if !kind.is_entry_point()
+            && this.opts.packages == options::Packages::ExternalInNodeModules
+            && is_package_path(import_path)
+            && !this.matches_user_external_pattern(import_path)
+        {
+            this.opts.packages = options::Packages::Bundle;
+            // Whoever runs the importer installs what is missing.
+            let found =
+                this.resolve_and_auto_install(source_dir, import_path, kind, GlobalCache::disable);
+            this.opts.packages = options::Packages::ExternalInNodeModules;
+            if let ResultUnion::Success(result) = found
+                && !result.flags.is_external()
+                && result.path_const().is_some_and(|path| {
+                    path.is_file()
+                        && bun_paths::is_absolute(path.text)
+                        && !strings::path_contains_node_modules_folder(path.text)
+                })
+            {
+                return ResultUnion::Success(result);
             }
         }
 
@@ -6430,6 +6452,29 @@ impl<'a> Resolver<'a> {
             return Ok(Some(merged_config));
         }
         Ok(None)
+    }
+
+    /// The files that the configuration file at `tsconfigpath` extends, nearest first: the ones
+    /// `load_tsconfig` merges into it.
+    pub fn tsconfig_extends_chain(&mut self, tsconfigpath: &[u8]) -> Vec<Box<[u8]>> {
+        let mut chain: Vec<Box<[u8]>> = Vec::new();
+        let mut current: Box<[u8]> = tsconfigpath.into();
+        // `load_tsconfig` follows no more.
+        while chain.len() < 63 {
+            let Ok(Some(config)) = self.parse_tsconfig(&current, FD::INVALID) else {
+                break;
+            };
+            let extended = (!config.extends.is_empty()).then(|| {
+                resolve_keeping_sep(&[&config.abs_path, b"..", &config.extends])
+                    .as_bytes()
+                    .into()
+            });
+            TSConfigJSON::destroy(config);
+            let Some(extended) = extended else { break };
+            chain.push(Box::clone(&extended));
+            current = extended;
+        }
+        chain
     }
 
     /// `opts.tsconfig_override`, which this resolver and its workers read in place of the

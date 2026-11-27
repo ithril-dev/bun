@@ -512,6 +512,8 @@ pub struct TestOptions {
     pub shard: Option<Shard>,
     /// `--cache` / `--no-cache`, else `[test] cache`. `None`: neither said.
     pub cache: Option<bool>,
+    /// `[test] cacheEnv`: names of environment variables, or globs of them, whose values are part of the key of `--cache`.
+    pub cache_env: Vec<Box<[u8]>>,
     /// `bun test --timings=<path>...`: per-file durations (ms), merged across files; the first is where `--update-timings` writes.
     pub timings_files: Vec<Box<[u8]>>,
     /// `bun test --update-timings`: merge this run's measured per-file durations into `timings_file`.
@@ -659,6 +661,7 @@ impl Default for TestOptions {
             test_worker: false,
             changed: None,
             cache: None,
+            cache_env: Vec::new(),
             seed_is_drawn: false,
             shard: None,
             timings_files: Vec::new(),

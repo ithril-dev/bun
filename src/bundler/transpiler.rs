@@ -819,6 +819,9 @@ pub(crate) fn resolver_bundle_options_subset(
         target: src.target,
         packages: match src.packages {
             options::PackagesOption::External => ropts::Packages::External,
+            options::PackagesOption::ExternalInNodeModules => {
+                ropts::Packages::ExternalInNodeModules
+            }
             options::PackagesOption::Bundle => ropts::Packages::Bundle,
         },
         // D042: same nominal type on both sides.

@@ -131,6 +131,10 @@ bitflags::bitflags! {
         const COMMONJS_MODULE_EXPORTS_ASSIGNED_DEOPTIMIZED = 1 << 6;
         /// See `Ast::commonjs_lifted_to_esm`.
         const COMMONJS_LIFTED_TO_ESM = 1 << 9;
+        /// See `Ast::depends_on_more_than_source`.
+        const DEPENDS_ON_MORE_THAN_SOURCE = 1 << 10;
+        /// See `Ast::has_dynamic_specifier`.
+        const HAS_DYNAMIC_SPECIFIER = 1 << 11;
         // _padding: u6 fills the rest
     }
 }
@@ -193,6 +197,11 @@ impl<'arena> BundledAst<'arena> {
         flags.set(Flags::FORCE_CJS_TO_ESM, ast.force_cjs_to_esm);
         flags.set(Flags::COMMONJS_LIFTED_TO_ESM, ast.commonjs_lifted_to_esm);
         flags.set(Flags::HAS_LAZY_EXPORT, ast.has_lazy_export);
+        flags.set(
+            Flags::DEPENDS_ON_MORE_THAN_SOURCE,
+            ast.depends_on_more_than_source,
+        );
+        flags.set(Flags::HAS_DYNAMIC_SPECIFIER, ast.has_dynamic_specifier);
         flags.set(
             Flags::COMMONJS_MODULE_EXPORTS_ASSIGNED_DEOPTIMIZED,
             ast.commonjs_module_exports_assigned_deoptimized,

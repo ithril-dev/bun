@@ -106,6 +106,8 @@ pub struct Ast<'a> {
     pub import_meta_ref: Ref,
     /// Output depends on more than the source text (macros, `import.meta.glob`), so don't cache it.
     pub depends_on_more_than_source: bool,
+    /// An `import()`, `require()` or `require.resolve()` whose argument is not a string: it has no import record.
+    pub has_dynamic_specifier: bool,
     /// See `Symbol::is_deferred_require`.
     pub has_deferred_requires: bool,
 }
@@ -153,6 +155,7 @@ impl<'a> Ast<'a> {
             has_commonjs_export_names: false,
             import_meta_ref: Ref::NONE,
             depends_on_more_than_source: false,
+            has_dynamic_specifier: false,
             has_deferred_requires: false,
         }
     }

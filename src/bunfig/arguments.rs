@@ -31,7 +31,7 @@ fn exit_code_of_failure(cmd: CommandTag) -> u32 {
 // ─── bunfig loading ──────────────────────────────────────────────────────────
 
 /// The XDG specification says to ignore `$XDG_CONFIG_HOME` when it is empty or a relative path.
-fn get_home_config_path() -> Option<Path> {
+pub fn get_home_config_path() -> Option<Path> {
     let config_home = (env_var::XDG_CONFIG_HOME.get())
         .map(|dir| bun_sys::existing_spelling(bun_sys::Fd::cwd(), dir));
     let dir = [config_home.as_deref(), env_var::HOME.get()]

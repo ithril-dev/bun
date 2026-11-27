@@ -17,6 +17,9 @@ pub enum Packages {
     #[default]
     Bundle,
     External,
+    /// `External`, but a package name that leads to a file outside every `node_modules` (a workspace,
+    /// `bun link`, package.json "imports") is resolved to that file.
+    ExternalInNodeModules,
 }
 
 #[derive(Default)]

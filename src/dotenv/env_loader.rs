@@ -642,6 +642,18 @@ impl Loader {
         Ok(())
     }
 
+    /// Every file `load` can read from the directory it runs in, whatever `NODE_ENV` is.
+    pub fn default_file_names() -> impl Iterator<Item = &'static [u8]> {
+        EnumSet::<DefaultEnvFile>::all()
+            .iter()
+            .map(DefaultEnvFile::name)
+    }
+
+    /// The files that `--env-file` named, as typed, whether they could be read or not.
+    pub fn custom_file_names(&self) -> impl Iterator<Item = &[u8]> {
+        self.custom_files_loaded.keys().iter().map(|name| &**name)
+    }
+
     fn loaded_count(&self) -> usize {
         self.default_files_loaded.len() + self.custom_files_loaded.count()
     }

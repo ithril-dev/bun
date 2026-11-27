@@ -258,6 +258,8 @@ pub struct P<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> {
     /// Only with `Features::lists_loads`
     pub(crate) while_loading: crate::lower::defer_requires::WhileLoading,
     pub(crate) has_deferred_requires: bool,
+    /// See `Ast::has_dynamic_specifier`.
+    pub(crate) has_dynamic_specifier: bool,
     pub(crate) fn_only_data_visit: FnOnlyDataVisit,
     pub(crate) allocated_names: List<'a, &'a [u8]>,
     // allocated_names: ListManaged(string) = ListManaged(string).init(bun.default_allocator),
@@ -927,6 +929,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
         loc: bun_ast::Loc,
         kind: &'static str,
     ) -> Result<(), crate::Error> {
+        self.has_dynamic_specifier = true;
         if !self.options.bundle
             || matches!(
                 self.options.allow_unresolved,
@@ -9366,6 +9369,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             ts_enums,
             import_meta_ref: self.import_meta_ref,
             depends_on_more_than_source: self.depends_on_more_than_source(),
+            has_dynamic_specifier: self.has_dynamic_specifier,
             has_deferred_requires: self.has_deferred_requires,
 
             symbols,
@@ -9657,6 +9661,7 @@ impl<'a, const TYPESCRIPT: bool, const SCAN_ONLY: bool> P<'a, TYPESCRIPT, SCAN_O
             fn_or_arrow_data_visit: FnOrArrowDataVisit::default(),
             while_loading: Default::default(),
             has_deferred_requires: false,
+            has_dynamic_specifier: false,
             fn_only_data_visit: FnOnlyDataVisit::default(),
             allocated_names: BumpVec::new_in(arena),
             latest_arrow_arg_loc: bun_ast::Loc::EMPTY,

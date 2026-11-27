@@ -1254,6 +1254,8 @@ impl CompileMode {
 pub enum PackagesOption {
     Bundle,
     External,
+    /// Not a value of `--packages`: see `bun_resolver::options::Packages::ExternalInNodeModules`.
+    ExternalInNodeModules,
 }
 
 impl PackagesOption {
@@ -1266,7 +1268,9 @@ impl PackagesOption {
 
     pub fn to_api(packages: Option<PackagesOption>) -> api::PackagesMode {
         match packages.unwrap_or(PackagesOption::Bundle) {
-            PackagesOption::External => api::PackagesMode::External,
+            PackagesOption::External | PackagesOption::ExternalInNodeModules => {
+                api::PackagesMode::External
+            }
             PackagesOption::Bundle => api::PackagesMode::Bundle,
         }
     }

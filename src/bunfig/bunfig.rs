@@ -721,6 +721,22 @@ impl<'a> Parser<'a, '_> {
                     }
                 }
 
+                if let Some(expr) = test.get(b"cacheEnv") {
+                    let ExprData::EArray(names) = &expr.data else {
+                        self.add_error(expr.loc, b"cacheEnv must be an array of strings")?;
+                        return Ok(());
+                    };
+                    let mut cache_env: Vec<Box<[u8]>> = Vec::new();
+                    for item in names.items.slice() {
+                        let ExprData::EString(name) = &item.data else {
+                            self.add_error(item.loc, b"cacheEnv must be an array of strings")?;
+                            return Ok(());
+                        };
+                        cache_env.push(estring_to_owned(name, self.bump));
+                    }
+                    self.ctx.test_options.cache_env = cache_env;
+                }
+
                 if let Some(expr) = test.get(b"randomize") {
                     self.expect(&expr, ExprTag::EBoolean)?;
                     randomize_from_config = expr.as_bool();
