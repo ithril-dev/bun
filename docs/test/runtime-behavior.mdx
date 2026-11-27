@@ -371,7 +371,10 @@ However, this means:
 
 ### Caching test results
 
-<Note>Experimental. The cache doesn't yet track everything a test can depend on. Read the limits below before you rely on it.</Note>
+<Note>
+  Experimental. The cache doesn't yet track everything a test can depend on. Read the limits below before you rely on
+  it.
+</Note>
 
 With `--cache`, Bun skips a test file that passed in an earlier run if nothing it depends on has changed since, the way `go test` does for packages:
 
@@ -402,7 +405,7 @@ A stored result is used when all of these are the same as in the run that stored
 - the file's path relative to the project root
 - the lockfile (`bun.lock`, `bun.lockb`, `package-lock.json`, `yarn.lock` or `pnpm-lock.yaml`, in the nearest directory that has one), which stands for everything in `node_modules`
 - `bunfig.toml` (the project's, the one `--config` names, and your global one)
-- every `package.json`, `tsconfig.json` and `jsconfig.json` in the directories of those files and above them, the files a tsconfig `extends`, and the file of `--tsconfig-override`
+- every `package.json`, `tsconfig.json` and `jsconfig.json` in the directories of those files and above them up to the project root, the files a tsconfig `extends`, and the file of `--tsconfig-override`. The project root is the directory of the lockfile, or the directory you run `bun test` in if there is no lockfile
 - preload scripts (`--preload`, `[test] preload`) and what they import
 - the `.env` files Bun loads (`.env`, `.env.test`, `.env.local` and the others), and the files of `--env-file`
 - the environment variables `NODE_ENV`, `TZ`, `CI`, `LANG`, `LC_*`, `FORCE_COLOR`, `NO_COLOR`, `NODE_*` and `BUN_*`, plus the ones you list in [`cacheEnv`](/test/configuration#cacheenv)
@@ -424,6 +427,7 @@ A run that writes a snapshot (a new `toMatchSnapshot()` or `toMatchInlineSnapsho
 - files a test reads at runtime (`fs.readFileSync`, `Bun.file`, fixtures)
 - environment variables that aren't in the list above or in `cacheEnv`
 - the contents of `node_modules` when the lockfile hasn't changed (a package edited or patched by hand)
+- a `package.json` or `tsconfig.json` in a directory above the project root
 - modules loaded in ways the list above doesn't name: `import.meta.resolve()`, `Bun.resolveSync()`, `createRequire()`, `mock.module()` with a computed name, plugins
 - anything outside the project: the network, databases, the clock, child processes
 
@@ -431,9 +435,28 @@ To see why a file ran, set `BUN_DEBUG_TEST_CACHE=1`. Bun then prints a line per 
 
 Without `--isolate`, test files share one global object. If one file relies on state that another leaves behind, skipping the other can change its result.
 
-The cache is not used, and the run behaves as if `--cache` wasn't given, with `--coverage`, `--update-snapshots`, `--rerun-each`, `--randomize` without `--seed`, `--parallel`, `--watch`, `--reporter=junit`, `--aot`, `--inspect` and the profiler flags.
+The cache is not used, and the run behaves as if `--cache` wasn't given, with `--coverage`, `--update-snapshots`, `--rerun-each`, `--randomize` without `--seed`, `--hot`, `--aot`, `--inspect` and the profiler flags.
 
-Results are stored in Bun's cache directory (`$XDG_CACHE_HOME/bun/@test@`, `~/Library/Caches/bun/@test@` on macOS, or `~/.bun/install/cache/@test@`). Set `BUN_TEST_CACHE_DIR` to use another directory. Entries hold no absolute path, so two checkouts of a project share them. It's always safe to delete the directory.
+#### With other flags
+
+- `--parallel`: a cached file is never sent to a worker. If every file is cached, no worker is started.
+- `--shard`: the shard is chosen first, from all the test files, and the cache is used within it. A shard has the same files whether they are cached or not.
+- `--changed`: git chooses the files, and the cache then skips the ones among them that have passed since they last changed.
+- `--watch`: after a change, only the files that depend on what changed run again. Bun also watches the lockfile, `bunfig.toml`, the `.env` files, the `package.json` and `tsconfig.json` files and the snapshot files that the results depend on. A file that doesn't exist yet (a new `.env.local`, say) is noticed on the next run, not by the watcher.
+- `--reporter=junit`: the report has the tests of a cached file as they were when the file ran, with their original durations, and the file's `<testsuite>` has `<property name="bun.cached" value="true" />`. A result stored by a run without the JUnit reporter has no line numbers, so the file runs once more the first time a report is asked for.
+- `--dots` and `--only-failures` print nothing for a cached file.
+
+#### Where results are stored
+
+Results are stored in Bun's cache directory (`$XDG_CACHE_HOME/bun/@test@`, `~/Library/Caches/bun/@test@` on macOS, or `~/.bun/install/cache/@test@`). Set `BUN_TEST_CACHE_DIR` to use another directory. Entries hold no absolute path, so two checkouts of a project share them, wherever they are on disk. Several `bun test` processes can use the directory at once.
+
+A result that no run has used for five days is removed; Bun checks at most once a day, at the end of a run. To remove every result now:
+
+```sh terminal icon="terminal"
+bun test --clear-cache
+```
+
+This runs no tests. It's also always safe to delete the directory yourself.
 
 To turn the cache on for a project, set [`cache = true`](/test/configuration#cache) under `[test]` in `bunfig.toml`. `--no-cache` turns it off for one run.
 
