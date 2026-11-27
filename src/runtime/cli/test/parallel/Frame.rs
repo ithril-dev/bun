@@ -13,7 +13,7 @@ pub(crate) enum Kind {
     /// u32 file_idx
     FileStart,
     /// u32 file_idx, str formatted_line (ANSI included; printed verbatim);
-    /// then, only when the worker runs with `--reporter`, the structured
+    /// then, only when the worker runs with `--reporter` or `--test-worker-records`, the structured
     /// result (`runner::encode_test_case`): u32 status, u32 assertions,
     /// u64 elapsed_ns, u32 line, str name, u32 n × {str scope_name,
     /// u32 scope_line}, u32 has_failure [, str name, str message, str body, u32 uncaught]
@@ -22,6 +22,7 @@ pub(crate) enum Kind {
     /// files, shuffled, retried, unhandled; u64 elapsed_ns; 3 × u32, 0 where nobody measures: the megabytes by which the worker grew at most, those of its largest child,
     /// and the worker's peak RSS so far
     /// then str: `runner::first_loads`
+    /// then u32: `TestCache::SnapshotUse::unstorable_since`
     FileDone,
     /// 3 × str: failures, skips, todos (verbatim repeat-buffer bytes)
     RepeatBufs,

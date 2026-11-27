@@ -119,6 +119,9 @@ pub(crate) struct TestRunner {
     pub(crate) coverage_skips_test_files: bool,
     /// Also true in a `--parallel` worker, whose records the coordinator replays into its own `JunitReporter`.
     pub(crate) reports_to_junit: bool,
+    /// A `--parallel` worker whose coordinator stores results (`--cache`): the structured result of every test is sent,
+    /// without what only a JUnit report needs (line numbers, the text of failures).
+    pub(crate) records_tests: bool,
 
     pub(crate) snapshots: RefCell<Snapshots>,
 

@@ -976,6 +976,9 @@ pub(crate) const TEST_ONLY_PARAMS: &[ParamType] = &[
         "--no-cache                       Run every test file, even with 'cache = true' in bunfig.toml."
     ),
     parse_param!(
+        "--clear-cache                    Delete the results that --cache has stored, and exit without running tests."
+    ),
+    parse_param!(
         "--isolate <STR>?                 Run each test file in a fresh global object. Leaked handles from one file cannot affect another. \"modules\": keep the global object and load each file's modules afresh (faster; files can see each other's changes to globals)."
     ),
     parse_param!(
@@ -989,6 +992,9 @@ pub(crate) const TEST_ONLY_PARAMS: &[ParamType] = &[
     ),
     parse_param!(
         "--test-worker                    (internal) Run as a --parallel worker, receiving files over IPC."
+    ),
+    parse_param!(
+        "--test-worker-records            (internal) As a --parallel worker, send the structured result of every test."
     ),
     parse_param!(
         "--files-from <STR>...            Read test file paths from a file, one per line, besides those on the command line. For lists longer than a command line may be."
@@ -2335,6 +2341,7 @@ fn parse_test_command_options(args: &clap::Args<clap::Help>, ctx: Context<'_>) {
     } else if args.flag(b"--cache") {
         ctx.test_options.cache = Some(true);
     }
+    ctx.test_options.clear_cache = args.flag(b"--clear-cache");
     if let Some(shard) = args.option(b"--shard") {
         let Some(sep) = strings::index_of_char(shard, b'/') else {
             bun_core::pretty_errorln!(
@@ -2441,6 +2448,7 @@ fn parse_test_command_options(args: &clap::Args<clap::Help>, ctx: Context<'_>) {
         }
     };
     ctx.test_options.test_worker = args.flag(b"--test-worker");
+    ctx.test_options.test_worker_records = args.flag(b"--test-worker-records");
 
     if let Some(parallel_str) = args.option(b"--parallel") {
         let parsed: u32 = if !parallel_str.is_empty() {

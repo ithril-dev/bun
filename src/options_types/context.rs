@@ -514,6 +514,10 @@ pub struct TestOptions {
     pub cache: Option<bool>,
     /// `[test] cacheEnv`: names of environment variables, or globs of them, whose values are part of the key of `--cache`.
     pub cache_env: Vec<Box<[u8]>>,
+    /// `bun test --clear-cache`: delete the stored results of `--cache` and run nothing.
+    pub clear_cache: bool,
+    /// A `--parallel` worker whose coordinator stores results: every `TestDone` has the structured result.
+    pub test_worker_records: bool,
     /// `bun test --timings=<path>...`: per-file durations (ms), merged across files; the first is where `--update-timings` writes.
     pub timings_files: Vec<Box<[u8]>>,
     /// `bun test --update-timings`: merge this run's measured per-file durations into `timings_file`.
@@ -662,6 +666,8 @@ impl Default for TestOptions {
             changed: None,
             cache: None,
             cache_env: Vec::new(),
+            clear_cache: false,
+            test_worker_records: false,
             seed_is_drawn: false,
             shard: None,
             timings_files: Vec::new(),

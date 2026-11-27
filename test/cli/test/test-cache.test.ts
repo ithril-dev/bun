@@ -1,7 +1,19 @@
 import { spawnSync } from "bun";
 import { describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, tempDir } from "harness";
-import { cpSync, existsSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import {
+  appendFileSync,
+  cpSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  utimesSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 
 const fixture = {
@@ -346,6 +358,10 @@ function entries(cacheDir: string): Record<string, string> {
   return found;
 }
 
+/** An entry without what differs from one run to the next. */
+const withoutTimes = (entry: string) =>
+  entry.replace(/^elapsed_ns \d+$/m, "elapsed_ns <ns>").replace(/^(test \w+ \d+) \d+ /gm, "$1 <ns> ");
+
 /** The lines the reporter printed for cached files, and the totals. */
 function report(stderr: string) {
   const lines = stderr.split(/\r?\n/);
@@ -372,7 +388,7 @@ describe.concurrent("bun test --cache replay", () => {
     const stored = entries(join(cwd, ".test-cache"));
     expect(Object.keys(stored).sort()).toEqual(
       Object.values(first.keys)
-        .map(key => `v1/${key.slice(0, 2)}/${key}`)
+        .map(key => `v2/${key.slice(0, 2)}/${key}`)
         .sort(),
     );
 
@@ -404,10 +420,10 @@ describe.concurrent("bun test --cache replay", () => {
     const key = first.keys["sub/counts.test.ts"];
     const stored = entries(join(cwd, ".test-cache"));
 
-    expect(Object.keys(stored)).toEqual([`v1/${key.slice(0, 2)}/${key}`]);
-    expect(Object.values(stored)[0].replace(/^elapsed_ns \d+$/m, "elapsed_ns <ns>")).toBe(
+    expect(Object.keys(stored)).toEqual([`v2/${key.slice(0, 2)}/${key}`]);
+    expect(withoutTimes(Object.values(stored)[0])).toBe(
       [
-        "bun-test-cache-entry 1",
+        "bun-test-cache-entry 2",
         `key ${key}`,
         "file sub/counts.test.ts",
         "pass 2",
@@ -416,6 +432,11 @@ describe.concurrent("bun test --cache replay", () => {
         "expectations 2",
         "filtered 0",
         "elapsed_ns <ns>",
+        "lines 0",
+        "test pass 2 <ns> 0 one",
+        "test pass 0 <ns> 0 two",
+        "test skip 0 <ns> 0 skipped",
+        "test todo 0 <ns> 0 later",
         "end",
         "",
       ].join("\n"),
@@ -599,12 +620,17 @@ describe.concurrent("bun test --cache replay", () => {
     ["garbage", () => "not an entry"],
     ["empty", () => ""],
     ["cut short", (entry: string) => entry.replace(/end\n$/, "")],
-    ["of another format", (entry: string) => entry.replace("bun-test-cache-entry 1", "bun-test-cache-entry 2")],
+    ["of another format", (entry: string) => entry.replace("bun-test-cache-entry 2", "bun-test-cache-entry 1")],
     ["of another key", (entry: string) => entry.replace(/^key ../m, "key zz")],
     ["without a count", (entry: string) => entry.replace(/^pass \d+\n/m, "")],
     ["with a count that is no number", (entry: string) => entry.replace(/^pass \d+$/m, "pass many")],
     ["with a count above u32", (entry: string) => entry.replace(/^pass \d+$/m, "pass 4294967296")],
     ["with a count that would overflow the totals", (entry: string) => entry.replace(/^pass \d+$/m, "pass 4294967295")],
+    ["without one of its tests", (entry: string) => entry.replace(/^test pass .*\n/m, "")],
+    ["with a test too many", (entry: string) => entry.replace(/^(test pass .*\n)/m, "$1$1")],
+    ["with a test that ended otherwise", (entry: string) => entry.replace(/^test pass /m, "test fail ")],
+    ["with a test that has no name", (entry: string) => entry.replace(/^(test pass \d+ \d+ \d+) .*$/m, "$1")],
+    ["with a test name that is cut", (entry: string) => entry.replace(/^(test pass .*)$/m, "$1%4")],
     [
       "with counts that add up to too much",
       (entry: string) => entry.replace(/^pass \d+$/m, "pass 1500000000").replace(/^skip \d+$/m, "skip 1500000000"),
@@ -617,7 +643,7 @@ describe.concurrent("bun test --cache replay", () => {
     takeRan(cwd);
     const stored = entries(cacheDir);
     const key = first.keys["b.test.ts"];
-    const path = `v1/${key.slice(0, 2)}/${key}`;
+    const path = `v2/${key.slice(0, 2)}/${key}`;
     writeFileSync(join(cacheDir, path), corrupt(stored[path]));
 
     const second = await run(cwd);
@@ -629,8 +655,7 @@ describe.concurrent("bun test --cache replay", () => {
       ran: "Ran 3 tests across 3 files (2 cached).",
     });
     expect(second.exitCode).toBe(0);
-    const strip = (entry: string) => entry.replace(/^elapsed_ns \d+$/m, "");
-    expect(strip(entries(cacheDir)[path])).toBe(strip(stored[path]));
+    expect(withoutTimes(entries(cacheDir)[path])).toBe(withoutTimes(stored[path]));
 
     const third = await run(cwd);
     expect(takeRan(cwd)).toEqual([]);
@@ -732,7 +757,7 @@ describe.concurrent("bun test --cache and what a result depends on", () => {
     expect(first.stderr).toContain("Bailed out after 1 failure");
     expect(first.exitCode).toBe(1);
     expect(Object.keys(entries(join(cwd, ".test-cache")))).toEqual([
-      `v1/${first.keys["a.test.ts"].slice(0, 2)}/${first.keys["a.test.ts"]}`,
+      `v2/${first.keys["a.test.ts"].slice(0, 2)}/${first.keys["a.test.ts"]}`,
     ]);
 
     const second = await run(cwd, ["--cache", "--bail"]);
@@ -886,8 +911,6 @@ describe.concurrent("bun test --cache bypass", () => {
     ["--update-snapshots", ["-u"]],
     ["--rerun-each", ["--rerun-each=2"]],
     ["--randomize", ["--randomize"]],
-    ["--parallel", ["--parallel=2"]],
-    ["--reporter", ["--reporter=junit", "--reporter-outfile=report.xml"]],
     ["--cpu-prof", ["--cpu-prof", "--cpu-prof-dir=profiles"]],
     ["--cpu-prof", ["--heap-prof", "--heap-prof-dir=profiles"]],
   ])("%s: %j runs every file and leaves the cache alone", async (reason, flags) => {
@@ -922,7 +945,7 @@ describe.concurrent("bun test --cache bypass", () => {
         .split(/\r?\n/)
         .filter(line => !line.startsWith("cache bypass ") && !line.includes("--seed=") && !/^\s*(PID|\d+):/.test(line))
         .map(line => line.replace(/\[[\d.]+m?s\]/g, "[time]"));
-    if (reason !== "--randomize" && reason !== "--parallel" && reason !== "--cpu-prof")
+    if (reason !== "--randomize" && reason !== "--cpu-prof")
       expect(lines(bypassed.stderr)).toEqual(lines(without.stderr));
   });
 
@@ -951,8 +974,8 @@ describe.concurrent("bun test --cache bypass", () => {
     expect(bypassed.exitCode).toBe(0);
   });
 
-  test("--watch runs every file and leaves the cache alone", async () => {
-    using dir = tempDir("test-cache-bypass-watch", loggedFixture);
+  test("--hot runs every file and leaves the cache alone", async () => {
+    using dir = tempDir("test-cache-bypass-hot", loggedFixture);
     const cwd = String(dir);
     const cacheDir = join(cwd, ".test-cache");
     await run(cwd);
@@ -961,7 +984,7 @@ describe.concurrent("bun test --cache bypass", () => {
     expect(Object.keys(stored)).toHaveLength(3);
 
     await using proc = Bun.spawn({
-      cmd: [bunExe(), "test", "--cache", "--watch"],
+      cmd: [bunExe(), "--hot", "test", "--cache"],
       cwd,
       env: { ...bunEnv, BUN_DEBUG_TEST_CACHE: "1", BUN_TEST_CACHE_DIR: cacheDir },
       stdout: "ignore",
@@ -977,7 +1000,7 @@ describe.concurrent("bun test --cache bypass", () => {
     }
     proc.kill();
 
-    expect(stderr).toContain("cache bypass --watch");
+    expect(stderr).toContain("cache bypass --hot");
     expect(report(stderr)).toEqual({
       cached: [],
       totals: ["3 pass", "0 fail", "3 expect() calls"],
@@ -1653,4 +1676,781 @@ test("bun test --cache --aot bypasses the cache", async () => {
   expect({ keys: result.keys, cacheDir: existsSync(join(cwd, ".test-cache")) }).toEqual({ keys: {}, cacheDir: false });
   expect(report(result.stderr).ran).toBe("Ran 1 test across 1 file.");
   expect(result.exitCode).toBe(0);
+});
+
+/** The files that were served from the cache, by what `(cached)` lines say. */
+const cachedFiles = (stderr: string) =>
+  report(stderr)
+    .cached.map(line => line.split(" (cached)")[0])
+    .sort();
+
+describe.concurrent("bun test --cache --parallel", () => {
+  test("stores what the workers ran, and then starts no worker for a file that is cached", async () => {
+    using dir = tempDir("test-cache-parallel", loggedFixture);
+    const cwd = String(dir);
+    const args = ["--cache", "--parallel=2"];
+
+    const first = await run(cwd, args);
+    expect(takeRan(cwd).sort()).toEqual(["a", "b", "c"]);
+    expect({ unstored: first.unstored, skips: first.skips, misses: first.misses }).toEqual({
+      unstored: {},
+      skips: {},
+      misses: { "a.test.ts": "no entry", "b.test.ts": "no entry", "c.test.ts": "no entry" },
+    });
+    expect(report(first.stderr)).toEqual({
+      cached: [],
+      totals: ["3 pass", "0 fail", "3 expect() calls"],
+      ran: "Ran 3 tests across 3 files.",
+    });
+    expect(first.exitCode).toBe(0);
+    const stored = entries(join(cwd, ".test-cache"));
+    expect(Object.keys(stored).sort()).toEqual(
+      Object.values(first.keys)
+        .map(key => `v2/${key.slice(0, 2)}/${key}`)
+        .sort(),
+    );
+
+    const second = await run(cwd, args);
+    expect(takeRan(cwd)).toEqual([]);
+    expect(report(second.stderr)).toEqual({
+      cached: ["a.test.ts (cached) 1 pass", "b.test.ts (cached) 1 pass", "c.test.ts (cached) 1 pass"],
+      totals: ["3 pass", "0 fail", "3 expect() calls"],
+      ran: "Ran 3 tests across 3 files (3 cached).",
+    });
+    expect(second.stderr).not.toContain("a.test.ts:");
+    expect(entries(join(cwd, ".test-cache"))).toEqual(stored);
+    expect(second.exitCode).toBe(0);
+
+    // Two files miss, so two workers run them; the third is not sent to either.
+    writeFileSync(join(cwd, "deep.ts"), `export const two = 2; // edited`);
+    writeFileSync(join(cwd, "b.test.ts"), logged("b") + "// edited\n");
+    const mixed = await run(cwd, args);
+    expect(takeRan(cwd).sort()).toEqual(["a", "b"]);
+    expect(report(mixed.stderr)).toEqual({
+      cached: ["c.test.ts (cached) 1 pass"],
+      totals: ["3 pass", "0 fail", "3 expect() calls"],
+      ran: "Ran 3 tests across 3 files (1 cached).",
+    });
+    expect(mixed.stderr).toContain("a.test.ts:");
+    expect(mixed.stderr).toContain("b.test.ts:");
+    expect(mixed.stderr).not.toContain("c.test.ts:");
+    expect(mixed.exitCode).toBe(0);
+
+    const third = await run(cwd, args);
+    expect(takeRan(cwd)).toEqual([]);
+    expect(report(third.stderr).ran).toBe("Ran 3 tests across 3 files (3 cached).");
+    expect(third.exitCode).toBe(0);
+  });
+
+  test("what the workers stored serves a run without workers that isolates as they do", async () => {
+    using dir = tempDir("test-cache-parallel-serial", loggedFixture);
+    const cwd = String(dir);
+    const parallel = await run(cwd, ["--cache", "--parallel=2"]);
+    expect(takeRan(cwd).sort()).toEqual(["a", "b", "c"]);
+
+    const serial = await run(cwd, ["--cache", "--isolate"]);
+    expect(takeRan(cwd)).toEqual([]);
+    expect(serial.keys).toEqual(parallel.keys);
+    expect(report(serial.stderr).ran).toBe("Ran 3 tests across 3 files (3 cached).");
+    expect(serial.exitCode).toBe(0);
+  });
+
+  test.each([["--isolate"], ["--isolate=modules"], ["--parallel=3", "--bail=1"]])(
+    "with %s a second run is served from the cache",
+    async (...flags) => {
+      using dir = tempDir("test-cache-parallel-flags", loggedFixture);
+      const cwd = String(dir);
+      const args = ["--cache", "--parallel=2", ...flags];
+      const first = await run(cwd, args);
+      expect(takeRan(cwd).sort()).toEqual(["a", "b", "c"]);
+      expect(first.unstored).toEqual({});
+      const second = await run(cwd, args);
+      expect(takeRan(cwd)).toEqual([]);
+      expect(report(second.stderr).ran).toBe("Ran 3 tests across 3 files (3 cached).");
+      expect(second.exitCode).toBe(0);
+    },
+  );
+
+  test("a file that fails in a worker is never stored", async () => {
+    using dir = tempDir("test-cache-parallel-fail", {
+      ...loggedFixture,
+      "fails.test.ts": logged("fails", "expect(1).toBe(2);"),
+    });
+    const cwd = String(dir);
+    const args = ["--cache", "--parallel=2"];
+
+    const first = await run(cwd, args);
+    expect(takeRan(cwd).sort()).toEqual(["a", "b", "c", "fails"]);
+    expect(first.unstored).toEqual({ "fails.test.ts": "it did not pass" });
+    expect(first.exitCode).toBe(1);
+
+    const second = await run(cwd, args);
+    expect(takeRan(cwd)).toEqual(["fails"]);
+    expect(cachedFiles(second.stderr)).toEqual(["a.test.ts", "b.test.ts", "c.test.ts"]);
+    expect(report(second.stderr)).toMatchObject({
+      totals: ["3 pass", "1 fail", "4 expect() calls"],
+      ran: "Ran 4 tests across 4 files (3 cached).",
+    });
+    expect(second.unstored).toEqual({ "fails.test.ts": "it did not pass" });
+    expect(second.exitCode).toBe(1);
+
+    writeFileSync(join(cwd, "fails.test.ts"), logged("fails"));
+    const fixed = await run(cwd, args);
+    expect(takeRan(cwd)).toEqual(["fails"]);
+    expect(fixed.exitCode).toBe(0);
+    const cached = await run(cwd, args);
+    expect(takeRan(cwd)).toEqual([]);
+    expect(report(cached.stderr).ran).toBe("Ran 4 tests across 4 files (4 cached).");
+    expect(cached.exitCode).toBe(0);
+  });
+
+  test("a file whose worker dies is not stored, and the files of the worker that replaces it are", async () => {
+    using dir = tempDir("test-cache-parallel-crash", {
+      ...loggedFixture,
+      // A second file that is never stored: with one file left to run, no worker is started.
+      "fails.test.ts": logged("fails", "expect(1).toBe(2);"),
+      "dies.test.ts": `
+        import { test } from "bun:test";
+        import { appendFileSync } from "node:fs";
+        test("dies", () => {
+          appendFileSync(import.meta.dir + "/ran.log", "dies\\n");
+          process.exit(7);
+        });
+      `,
+    });
+    const cwd = String(dir);
+    const args = ["--cache", "--parallel=2"];
+
+    const first = await run(cwd, args);
+    expect(takeRan(cwd).sort()).toEqual(["a", "b", "c", "dies", "fails"]);
+    expect(first.stderr).toContain("(worker crashed: exit code 7)");
+    expect(Object.keys(entries(join(cwd, ".test-cache"))).sort()).toEqual(
+      ["a.test.ts", "b.test.ts", "c.test.ts"]
+        .map(file => `v2/${first.keys[file].slice(0, 2)}/${first.keys[file]}`)
+        .sort(),
+    );
+    expect(first.exitCode).toBe(1);
+
+    const second = await run(cwd, args);
+    expect(takeRan(cwd).sort()).toEqual(["dies", "fails"]);
+    expect(cachedFiles(second.stderr)).toEqual(["a.test.ts", "b.test.ts", "c.test.ts"]);
+    expect(second.stderr).toContain("(worker crashed: exit code 7)");
+    expect(second.exitCode).toBe(1);
+  });
+
+  test("--bail: the file that fails is not stored, and no file that is cached is run to get there", async () => {
+    using dir = tempDir("test-cache-parallel-bail", {
+      ...loggedFixture,
+      "fails.test.ts": logged("fails", "expect(1).toBe(2);"),
+    });
+    const cwd = String(dir);
+    await run(cwd, ["--cache", "--parallel=2"]);
+    takeRan(cwd);
+
+    const bailed = await run(cwd, ["--cache", "--parallel=2", "--bail=1"]);
+    expect(takeRan(cwd)).toEqual(["fails"]);
+    expect(cachedFiles(bailed.stderr)).toEqual(["a.test.ts", "b.test.ts", "c.test.ts"]);
+    expect(bailed.exitCode).toBe(1);
+    expect(Object.keys(entries(join(cwd, ".test-cache")))).toHaveLength(3);
+  });
+
+  test("what a worker did with snapshots, retries and a drawn seed keeps a file from being stored", async () => {
+    using dir = tempDir("test-cache-parallel-nostore", {
+      "b.test.ts": logged("b"),
+      "c.test.ts": logged("c"),
+      "snap.test.ts": logged("snap", `expect({ a: 1 }).toMatchSnapshot();`),
+      "filesnap.test.ts": logged("filesnap", `expect("text").toMatchFileSnapshot(import.meta.dir + "/saved.txt");`),
+      "saved.txt": "text",
+      "flaky.test.ts": `
+        import { test, expect } from "bun:test";
+        let attempts = 0;
+        test("flaky", () => {
+          expect(++attempts).toBe(2);
+        });
+      `,
+      "shuffled.test.ts": `
+        import { describe, test, expect } from "bun:test";
+        describe.shuffle("shuffled", () => {
+          test("one", () => expect(1).toBe(1));
+          test("two", () => expect(2).toBe(2));
+        });
+      `,
+    });
+    const cwd = String(dir);
+    const args = ["--cache", "--parallel=2", "--retry=2"];
+    const env = { CI: "false", GITHUB_ACTIONS: undefined };
+
+    const first = await run(cwd, args, env);
+    expect(first.unstored).toEqual({
+      "snap.test.ts": "a snapshot was written",
+      "filesnap.test.ts": "toMatchFileSnapshot() reads a file that is not in the key",
+      "flaky.test.ts": "a test passed only when it was retried",
+      "shuffled.test.ts": "describe.shuffle() used a seed that was not given",
+    });
+    expect(takeRan(cwd).sort()).toEqual(["b", "c", "filesnap", "snap"]);
+    expect(first.exitCode).toBe(0);
+
+    // The snapshot file is there now, and it is what the key of this run has.
+    const second = await run(cwd, args, env);
+    expect(second.unstored).toEqual({
+      "filesnap.test.ts": "toMatchFileSnapshot() reads a file that is not in the key",
+      "flaky.test.ts": "a test passed only when it was retried",
+      "shuffled.test.ts": "describe.shuffle() used a seed that was not given",
+    });
+    expect(takeRan(cwd).sort()).toEqual(["filesnap", "snap"]);
+    expect(cachedFiles(second.stderr)).toEqual(["b.test.ts", "c.test.ts"]);
+
+    const third = await run(cwd, args, env);
+    expect(takeRan(cwd).sort()).toEqual(["filesnap"]);
+    expect(cachedFiles(third.stderr)).toEqual(["b.test.ts", "c.test.ts", "snap.test.ts"]);
+    expect(third.exitCode).toBe(0);
+  });
+
+  test("processes that share a cache directory leave whole entries, whichever of them wrote last", async () => {
+    const files: Record<string, string> = { "lib.ts": fixture["lib.ts"], "deep.ts": fixture["deep.ts"] };
+    const names = ["a", "b", "c", "d", "e", "f", "g", "h"];
+    for (const name of names) files[`${name}.test.ts`] = logged(name);
+    using dir = tempDir("test-cache-concurrent", { "one/package.json": "{}" });
+    const cacheDir = join(String(dir), "cache");
+    // The same project four times: no absolute path is in a key, so all four write the same entries.
+    const copies = ["one", "two", "three", "four"].map(copy => join(String(dir), copy));
+    for (const copy of copies) {
+      mkdirSync(copy, { recursive: true });
+      writeFileSync(join(copy, "package.json"), "{}");
+      for (const [name, contents] of Object.entries(files)) writeFileSync(join(copy, name), contents);
+    }
+    const env = { BUN_TEST_CACHE_DIR: cacheDir };
+
+    const cold = await Promise.all(
+      copies.map((copy, i) => run(copy, i % 2 ? ["--cache", "--parallel=2"] : ["--cache", "--isolate"], env)),
+    );
+    for (const result of cold) {
+      expect(result.keys).toEqual(cold[0].keys);
+      // Each either ran a file or was served what another had stored by then.
+      expect(report(result.stderr).totals).toEqual(["8 pass", "0 fail", "8 expect() calls"]);
+      expect(result.stderr).not.toContain("the entry is not valid");
+      expect(result.stderr).not.toContain("results are not stored");
+      expect(result.exitCode).toBe(0);
+    }
+    const stored = entries(cacheDir);
+    expect(Object.keys(stored)).toHaveLength(8);
+    for (const entry of Object.values(stored)) expect(entry).toMatch(/^bun-test-cache-entry 2\n[^]*\nend\n$/);
+    // Nothing is left of the files that were renamed into place.
+    expect((readdirSync(cacheDir, { recursive: true }) as string[]).filter(name => name.endsWith(".tmp"))).toEqual([]);
+
+    for (const copy of copies) takeRan(copy);
+    const warm = await Promise.all(copies.map(copy => run(copy, ["--cache", "--parallel=2"], env)));
+    for (const [i, result] of warm.entries()) {
+      expect(takeRan(copies[i])).toEqual([]);
+      expect(report(result.stderr).ran).toBe("Ran 8 tests across 8 files (8 cached).");
+      expect(result.exitCode).toBe(0);
+    }
+  });
+});
+
+describe.concurrent("bun test --cache with --shard and --changed", () => {
+  const sharded: Record<string, string> = {};
+  for (const name of ["a", "b", "c", "d", "e", "f"]) sharded[`${name}.test.ts`] = logged(name);
+
+  test("a shard has the same files whatever is cached", async () => {
+    using dir = tempDir("test-cache-shard", sharded);
+    const cwd = String(dir);
+
+    const cold = [await run(cwd, ["--cache", "--shard=1/2"]), null!];
+    const firstShard = takeRan(cwd).sort();
+    expect(firstShard).toHaveLength(3);
+    expect(cold[0].stderr).toContain("--shard=1/2: running 3/6 test files");
+
+    // The first shard is cached and the second is not.
+    cold[1] = await run(cwd, ["--cache", "--shard=2/2"]);
+    const secondShard = takeRan(cwd).sort();
+    expect([...firstShard, ...secondShard].sort()).toEqual(["a", "b", "c", "d", "e", "f"]);
+    expect(cachedFiles(cold[1].stderr)).toEqual([]);
+
+    // Everything is cached: each shard is served the files it ran, and no other.
+    for (const [index, files] of [firstShard, secondShard].entries()) {
+      const warm = await run(cwd, ["--cache", `--shard=${index + 1}/2`]);
+      expect(takeRan(cwd)).toEqual([]);
+      expect(warm.stderr).toContain(`--shard=${index + 1}/2: running 3/6 test files`);
+      expect(cachedFiles(warm.stderr)).toEqual(files.map(name => `${name}.test.ts`));
+      expect(Object.keys(warm.keys).sort()).toEqual(files.map(name => `${name}.test.ts`));
+      expect(report(warm.stderr).ran).toBe("Ran 3 tests across 3 files (3 cached).");
+      expect(warm.exitCode).toBe(0);
+    }
+
+    // One file of the first shard is stale: the shard runs that file and is served the others.
+    writeFileSync(join(cwd, `${firstShard[1]}.test.ts`), logged(firstShard[1]) + "// edited\n");
+    const partial = await run(cwd, ["--cache", "--shard=1/2"]);
+    expect(takeRan(cwd)).toEqual([firstShard[1]]);
+    expect(cachedFiles(partial.stderr)).toEqual([firstShard[0], firstShard[2]].map(name => `${name}.test.ts`));
+    const other = await run(cwd, ["--cache", "--shard=2/2"]);
+    expect(takeRan(cwd)).toEqual([]);
+    expect(cachedFiles(other.stderr)).toEqual(secondShard.map(name => `${name}.test.ts`));
+  });
+
+  test("--changed chooses the files, and the cache serves the ones among them that it has", async () => {
+    using dir = tempDir("test-cache-changed-replay", loggedFixture);
+    using config = tempDir("test-cache-gitconfig", { "empty.gitconfig": "" });
+    const cwd = String(dir);
+    const gitEnv = { GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: join(String(config), "empty.gitconfig") };
+    writeFileSync(join(cwd, ".gitignore"), ".test-cache\nran.log\n");
+    for (const args of [
+      ["init", "-q"],
+      ["add", "-A"],
+      [
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.com",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-q",
+        "-m",
+        "initial",
+      ],
+    ]) {
+      const git = spawnSync({
+        cmd: ["git", ...args],
+        cwd,
+        env: { ...bunEnv, ...gitEnv },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect({ args, stderr: git.stderr.toString(), exitCode: git.exitCode }).toEqual({
+        args,
+        stderr: "",
+        exitCode: 0,
+      });
+    }
+    writeFileSync(join(cwd, "deep.ts"), `export const two = 2; // edited`);
+    writeFileSync(join(cwd, "b.test.ts"), logged("b") + "// edited\n");
+
+    const first = await run(cwd, ["--cache", "--changed"], gitEnv);
+    expect(takeRan(cwd).sort()).toEqual(["a", "b"]);
+    expect(Object.keys(first.keys).sort()).toEqual(["a.test.ts", "b.test.ts"]);
+    expect(first.exitCode).toBe(0);
+
+    // Still changed as git sees it, and unchanged since it passed.
+    const second = await run(cwd, ["--cache", "--changed"], gitEnv);
+    expect(takeRan(cwd)).toEqual([]);
+    expect(cachedFiles(second.stderr)).toEqual(["a.test.ts", "b.test.ts"]);
+    expect(report(second.stderr).ran).toBe("Ran 2 tests across 2 files (2 cached).");
+    expect(second.exitCode).toBe(0);
+
+    writeFileSync(join(cwd, "b.test.ts"), logged("b") + "// edited again\n");
+    const third = await run(cwd, ["--cache", "--changed"], gitEnv);
+    expect(takeRan(cwd)).toEqual(["b"]);
+    expect(cachedFiles(third.stderr)).toEqual(["a.test.ts"]);
+    expect(report(third.stderr).ran).toBe("Ran 2 tests across 2 files (1 cached).");
+
+    // What --changed left out was never run, so a run of everything runs it.
+    const all = await run(cwd, ["--cache"], gitEnv);
+    expect(takeRan(cwd)).toEqual(["c"]);
+    expect(cachedFiles(all.stderr)).toEqual(["a.test.ts", "b.test.ts"]);
+    expect(all.exitCode).toBe(0);
+  });
+});
+
+// As for `--changed --watch`: on Windows a parent process starts the run again, and what it prints cannot be told apart.
+describe.skipIf(isWindows)("bun test --cache --watch", () => {
+  test("a change runs the files that depend on what changed, also on a file that is no module", async () => {
+    using dir = tempDir("test-cache-watch", {
+      ...loggedFixture,
+      "package.json": JSON.stringify({ name: "watched" }),
+      "tsconfig.json": JSON.stringify({ compilerOptions: {} }),
+    });
+    const cwd = String(dir);
+    await using proc = Bun.spawn({
+      cmd: [bunExe(), "test", "--cache", "--watch", "--no-clear-screen"],
+      cwd,
+      env: { ...bunEnv, BUN_TEST_CACHE_DIR: join(cwd, ".test-cache") },
+      stdout: "ignore",
+      stderr: "pipe",
+      stdin: "ignore",
+    });
+    const reader = proc.stderr.getReader();
+    const decoder = new TextDecoder();
+    let buf = "";
+    /** What was printed from `from` on, once it has the summary of a run. */
+    async function nextRun(from: number): Promise<string> {
+      while (!/^Ran \d+ tests? across .*\]$/m.test(buf.slice(from))) {
+        const { value, done } = await reader.read();
+        if (done) throw new Error(`the stream closed before a run ended\n${buf}`);
+        buf += decoder.decode(value, { stream: true });
+      }
+      return buf.slice(from);
+    }
+
+    const first = await nextRun(0);
+    expect({ ran: takeRan(cwd).sort(), cached: cachedFiles(first) }).toEqual({ ran: ["a", "b", "c"], cached: [] });
+
+    // Only a.test.ts imports it. The others were stored by the run before.
+    let from = buf.length;
+    writeFileSync(join(cwd, "deep.ts"), `export const two = 2; // edited`);
+    const afterModule = await nextRun(from);
+    expect({ ran: takeRan(cwd), cached: cachedFiles(afterModule) }).toEqual({
+      ran: ["a"],
+      cached: ["b.test.ts", "c.test.ts"],
+    });
+    expect(report(afterModule).ran).toBe("Ran 3 tests across 3 files (2 cached).");
+
+    // No file was loaded in this run or the last that would have made the watcher watch what follows:
+    // deep.ts again while every file is cached, and then a file that no module loader reads.
+    from = buf.length;
+    writeFileSync(join(cwd, "deep.ts"), `export const two = 2; // edited again`);
+    const afterSecondEdit = await nextRun(from);
+    expect({ ran: takeRan(cwd), cached: cachedFiles(afterSecondEdit) }).toEqual({
+      ran: ["a"],
+      cached: ["b.test.ts", "c.test.ts"],
+    });
+
+    from = buf.length;
+    writeFileSync(join(cwd, "tsconfig.json"), JSON.stringify({ compilerOptions: { jsx: "react" } }));
+    const afterConfig = await nextRun(from);
+    expect({ ran: takeRan(cwd).sort(), cached: cachedFiles(afterConfig) }).toEqual({
+      ran: ["a", "b", "c"],
+      cached: [],
+    });
+
+    proc.kill();
+    reader.releaseLock();
+  });
+});
+
+describe.concurrent("bun test --cache and reporters", () => {
+  const reported = {
+    "a.test.ts": `
+      import { describe, test, expect } from "bun:test";
+      describe("outer", () => {
+        describe("inner & <co>", () => {
+          test("adds  two spaces % and \\"quotes\\"", () => {
+            expect(1 + 1).toBe(2);
+            expect(2).toBe(2);
+          });
+          test.skip("is skipped", () => {});
+        });
+        test.todo("is for later");
+      });
+      test("at the top", () => expect(1).toBe(1));
+    `,
+    "b.test.ts": `
+      import { test, expect } from "bun:test";
+      test.each([1, 2])("b %d", n => expect(n).toBe(n));
+    `,
+    "sub/c.test.ts": `
+      import { describe, test, expect } from "bun:test";
+      describe("", () => {
+        test("in a block without a name", () => expect(1).toBe(1));
+      });
+    `,
+  };
+  /** A report without what differs between two runs, and without what marks a file as cached. */
+  const comparable = (xml: string) =>
+    xml
+      .replace(/ time="[^"]*"/g, "")
+      .replace(/ timestamp="[^"]*"/g, "")
+      .replace(/ +<property name="bun.cached" value="true" \/>\n/g, "")
+      .replace(/ +<properties>\n +<\/properties>\n/g, "");
+  const junit = (file: string) => ["--cache", "--reporter=junit", `--reporter-outfile=${file}`];
+
+  test.each([
+    ["without workers", []],
+    ["with --parallel", ["--parallel=2"]],
+    ["with flat suites", ["--reporter-junit-suites=flat"]],
+  ])("a JUnit report has the tests of a cached file as when they ran: %s", async (_, flags) => {
+    using dir = tempDir("test-cache-junit", reported);
+    const cwd = String(dir);
+
+    const ran = await run(cwd, [...junit("ran.xml"), ...flags]);
+    expect({ unstored: ran.unstored, exitCode: ran.exitCode }).toEqual({ unstored: {}, exitCode: 0 });
+    const ranXml = readFileSync(join(cwd, "ran.xml"), "utf8");
+    expect(ranXml).not.toContain("bun.cached");
+    expect(ranXml).toContain('<testsuites name="bun test" tests="7" assertions="6" failures="0" skipped="2"');
+
+    const cached = await run(cwd, [...junit("cached.xml"), ...flags]);
+    expect(report(cached.stderr).ran).toBe("Ran 7 tests across 3 files (3 cached).");
+    const cachedXml = readFileSync(join(cwd, "cached.xml"), "utf8");
+    expect(comparable(cachedXml)).toBe(comparable(ranXml));
+    expect(cachedXml.match(/<property name="bun.cached" value="true" \/>/g)).toHaveLength(3);
+    // The times are those of the run that was stored.
+    const times = (xml: string) =>
+      [...xml.matchAll(/<testcase name="([^"]*)"[^>]* time="([^"]*)"/g)].map(m => m.slice(1));
+    expect(times(cachedXml)).toEqual(times(ranXml));
+    expect(cached.exitCode).toBe(0);
+
+    // One file runs and two are cached: the report still has all three.
+    writeFileSync(join(cwd, "b.test.ts"), reported["b.test.ts"] + "// edited\n");
+    const mixed = await run(cwd, [...junit("mixed.xml"), ...flags]);
+    expect(cachedFiles(mixed.stderr)).toEqual(["a.test.ts", join("sub", "c.test.ts")]);
+    const mixedXml = readFileSync(join(cwd, "mixed.xml"), "utf8");
+    expect(mixedXml.match(/<property name="bun.cached" value="true" \/>/g)).toHaveLength(2);
+    const suites = (xml: string) =>
+      [...comparable(xml).matchAll(/^  <testsuite name="([^"]*)"/gm)].map(m => m[1]).sort();
+    expect(suites(mixedXml)).toEqual(suites(ranXml));
+    expect(mixedXml).toContain('<testsuites name="bun test" tests="7" assertions="6" failures="0" skipped="2"');
+    expect(mixed.exitCode).toBe(0);
+  });
+
+  test("a result that was stored without a report is run again for one, and then serves both", async () => {
+    using dir = tempDir("test-cache-junit-lines", loggedFixture);
+    const cwd = String(dir);
+    await run(cwd);
+    expect(takeRan(cwd).sort()).toEqual(["a", "b", "c"]);
+
+    const first = await run(cwd, junit("report.xml"));
+    expect(takeRan(cwd).sort()).toEqual(["a", "b", "c"]);
+    expect(first.misses).toEqual({
+      "a.test.ts": "the entry has no line numbers for the JUnit report",
+      "b.test.ts": "the entry has no line numbers for the JUnit report",
+      "c.test.ts": "the entry has no line numbers for the JUnit report",
+    });
+
+    const second = await run(cwd, junit("report.xml"));
+    expect(takeRan(cwd)).toEqual([]);
+    expect(readFileSync(join(cwd, "report.xml"), "utf8")).toMatch(/<testcase name="b"[^>]* line="4"/);
+    const plain = await run(cwd);
+    expect(takeRan(cwd)).toEqual([]);
+    expect(second.keys).toEqual(plain.keys);
+    expect(plain.exitCode).toBe(0);
+  });
+
+  test.each([
+    ["without workers", []],
+    ["with --parallel", ["--parallel=2"]],
+  ])("the skipped and todo tests of a cached file are listed after a long run: %s", async (_, flags) => {
+    const many = Array.from({ length: 11 }, (_, i) => `test("passes ${i}", () => expect(${i}).toBe(${i}));`).join("\n");
+    const file = (name: string) => `
+      import { describe, test, expect } from "bun:test";
+      describe("${name} block", () => {
+        ${many}
+        test.skip("${name} is skipped", () => {});
+        describe("deeper", () => {
+          test.todo("${name} is for later");
+        });
+      });
+    `;
+    using dir = tempDir("test-cache-recap", { "a.test.ts": file("a"), "b.test.ts": file("b") });
+    const cwd = String(dir);
+    /** The two lists, sorted: workers end in any order. */
+    const lists = (stderr: string) => {
+      const lines = stderr.split(/\r?\n/);
+      const from = lines.indexOf("2 tests skipped:");
+      const to = lines.findIndex(line => line.trim() === "22 pass");
+      return from < 0 ? undefined : lines.slice(from, to).sort();
+    };
+
+    const ran = await run(cwd, ["--cache", ...flags]);
+    expect(lists(ran.stderr)).toEqual(
+      [
+        "",
+        "",
+        "",
+        "(skip) a block > a is skipped",
+        "(skip) b block > b is skipped",
+        "(todo) a block > deeper > a is for later",
+        "(todo) b block > deeper > b is for later",
+        "2 tests skipped:",
+        "2 tests todo:",
+      ].sort(),
+    );
+    const cached = await run(cwd, ["--cache", ...flags]);
+    expect(report(cached.stderr).ran).toBe("Ran 26 tests across 2 files (2 cached).");
+    expect(lists(cached.stderr)).toEqual(lists(ran.stderr));
+
+    // Dots have no such lists, cached or not.
+    const dots = await run(cwd, ["--cache", "--dots", ...flags]);
+    expect(dots.stderr).not.toContain("is skipped");
+    expect(report(dots.stderr)).toEqual({
+      cached: [],
+      totals: ["22 pass", "2 skip", "2 todo", "0 fail", "22 expect() calls"],
+      ran: "Ran 26 tests across 2 files (2 cached).",
+    });
+    expect(cached.exitCode).toBe(0);
+  });
+});
+
+describe.concurrent("bun test --cache and where the project is", () => {
+  const project = {
+    "package.json": JSON.stringify({ name: "project" }),
+    "tsconfig.json": JSON.stringify({ compilerOptions: {} }),
+    "pkg/a.test.ts": logged("a"),
+    "pkg/package.json": JSON.stringify({ name: "pkg" }),
+  };
+
+  test.each([
+    ["the directory of the lockfile", { "bun.lock": "{}" }, "pkg"],
+    ["the working directory when there is no lockfile", {}, "."],
+  ])("configuration files above %s are not part of a key", async (_, lockfile, from) => {
+    using dir = tempDir("test-cache-root", {
+      "package.json": JSON.stringify({ name: "above" }),
+      "tsconfig.json": JSON.stringify({ compilerOptions: { jsx: "react" } }),
+    });
+    const above = String(dir);
+    const env = { BUN_TEST_CACHE_DIR: join(above, "cache") };
+    const [shallow, deep] = [join(above, "one"), join(above, "a", "b", "c", "two")];
+    for (const root of [shallow, deep]) {
+      for (const [name, contents] of Object.entries({ ...project, ...lockfile })) {
+        mkdirSync(join(root, name, ".."), { recursive: true });
+        writeFileSync(join(root, name), contents);
+      }
+    }
+
+    const first = await run(join(shallow, from), ["--cache"], env);
+    expect(takeRan(join(shallow, "pkg"))).toEqual(["a"]);
+    expect(first.unstored).toEqual({});
+
+    // The same project, deeper in the file system: the same keys, so it is served what the other stored.
+    const second = await run(join(deep, from), ["--cache"], env);
+    expect(takeRan(join(deep, "pkg"))).toEqual([]);
+    expect(second.keys).toEqual(first.keys);
+    expect(report(second.stderr).ran).toBe("Ran 1 test across 1 file (1 cached).");
+
+    // What is above the project is not the project's.
+    writeFileSync(join(above, "package.json"), JSON.stringify({ name: "above", type: "module" }));
+    const third = await run(join(deep, from), ["--cache"], env);
+    expect(takeRan(join(deep, "pkg"))).toEqual([]);
+    expect(third.keys).toEqual(first.keys);
+
+    // What is in the project is, also above the working directory.
+    writeFileSync(join(deep, "tsconfig.json"), JSON.stringify({ compilerOptions: { jsx: "preserve" } }));
+    const fourth = await run(join(deep, from), ["--cache"], env);
+    expect(takeRan(join(deep, "pkg"))).toEqual(["a"]);
+    expect(fourth.keys).not.toEqual(first.keys);
+    expect(fourth.exitCode).toBe(0);
+  });
+});
+
+describe.concurrent("bun test --cache housekeeping", () => {
+  const day = 24 * 60 * 60;
+  const entryPath = (cacheDir: string, key: string) => join(cacheDir, "v2", key.slice(0, 2), key);
+  const age = (path: string, seconds: number) => {
+    const then = Date.now() / 1000 - seconds;
+    utimesSync(path, then, then);
+  };
+
+  test("the cache directory says what it is", async () => {
+    using dir = tempDir("test-cache-readme", loggedFixture);
+    const cwd = String(dir);
+    await run(cwd);
+    const readme = readFileSync(join(cwd, ".test-cache", "README"), "utf8");
+    expect(readme).toContain("bun test --cache");
+    expect(readme).toContain("bun test --clear-cache");
+
+    // It is the user's to edit.
+    writeFileSync(join(cwd, ".test-cache", "README"), "mine");
+    writeFileSync(join(cwd, "b.test.ts"), logged("b") + "// edited\n");
+    await run(cwd);
+    expect(readFileSync(join(cwd, ".test-cache", "README"), "utf8")).toBe("mine");
+  });
+
+  test("an entry that no run has used for five days is removed, at most once a day", async () => {
+    using dir = tempDir("test-cache-trim", loggedFixture);
+    const cwd = String(dir);
+    const cacheDir = join(cwd, ".test-cache");
+    const trimFile = join(cacheDir, "v2", "trim.txt");
+
+    const first = await run(cwd);
+    expect(first.stderr).toContain("cache trim 0");
+    const trimmedAt = Number(readFileSync(trimFile, "utf8"));
+    expect(Math.abs(trimmedAt - Date.now() / 1000)).toBeLessThan(day);
+
+    // The last trim was a minute ago: nothing is looked at, however old.
+    for (const key of Object.values(first.keys)) age(entryPath(cacheDir, key), 30 * day);
+    writeFileSync(join(cwd, "b.test.ts"), logged("b") + "// edited\n");
+    const second = await run(cwd);
+    expect(second.stderr).not.toContain("cache trim");
+    expect(takeRan(cwd).sort()).toEqual(["a", "b", "b", "c"]);
+    expect(Object.keys(entries(cacheDir))).toHaveLength(4);
+    // A hit says that the entry is in use.
+    for (const file of ["a.test.ts", "c.test.ts"])
+      expect(Date.now() - statSync(entryPath(cacheDir, first.keys[file])).mtimeMs).toBeLessThan(day * 1000);
+    expect(Date.now() - statSync(entryPath(cacheDir, first.keys["b.test.ts"])).mtimeMs).toBeGreaterThan(
+      29 * day * 1000,
+    );
+
+    // The last trim was two days ago. The entry of the b.test.ts that is gone is six days old, and so are a
+    // file that never became an entry and an entry of an earlier format. The entries in use are as old, until they are used.
+    for (const key of [...Object.values(first.keys), second.keys["b.test.ts"]]) age(entryPath(cacheDir, key), 6 * day);
+    const abandoned = entryPath(cacheDir, first.keys["a.test.ts"]) + ".1f-2e.tmp";
+    writeFileSync(abandoned, "");
+    age(abandoned, 6 * day);
+    const earlier = join(cacheDir, "v1", "ab", Buffer.alloc(64, "ab").toString());
+    mkdirSync(join(earlier, ".."), { recursive: true });
+    writeFileSync(earlier, "bun-test-cache-entry 1\n");
+    age(earlier, 6 * day);
+    // Not an entry: it stays, whatever its age.
+    const foreign = join(cacheDir, "v2", "notes.txt");
+    writeFileSync(foreign, "");
+    age(foreign, 6 * day);
+    writeFileSync(trimFile, `${Math.floor(Date.now() / 1000) - 2 * day}\n`);
+
+    const third = await run(cwd);
+    expect(takeRan(cwd)).toEqual([]);
+    expect(third.stderr).toContain("cache trim 2");
+    expect(Object.keys(entries(cacheDir)).sort()).toEqual(
+      Object.values(second.keys)
+        .map(key => `v2/${key.slice(0, 2)}/${key}`)
+        .sort(),
+    );
+    expect({ abandoned: existsSync(abandoned), earlier: existsSync(earlier), foreign: existsSync(foreign) }).toEqual({
+      abandoned: false,
+      earlier: false,
+      foreign: true,
+    });
+    expect(Math.abs(Number(readFileSync(trimFile, "utf8")) - Date.now() / 1000)).toBeLessThan(day);
+    expect(third.exitCode).toBe(0);
+
+    // An entry that is younger than five days stays.
+    age(entryPath(cacheDir, second.keys["a.test.ts"]), 4 * day);
+    writeFileSync(join(cwd, "a.test.ts"), logged("a") + "// edited\n");
+    writeFileSync(trimFile, `${Math.floor(Date.now() / 1000) - 2 * day}\n`);
+    const fourth = await run(cwd);
+    expect(fourth.stderr).toContain("cache trim 0");
+    expect(existsSync(entryPath(cacheDir, second.keys["a.test.ts"]))).toBe(true);
+  });
+
+  test("--clear-cache removes every result and nothing else, and runs no test", async () => {
+    using dir = tempDir("test-cache-clear", loggedFixture);
+    const cwd = String(dir);
+    const cacheDir = join(cwd, ".test-cache");
+    await run(cwd);
+    expect(takeRan(cwd).sort()).toEqual(["a", "b", "c"]);
+    expect(Object.keys(entries(cacheDir))).toHaveLength(3);
+
+    const cleared = await run(cwd, ["--clear-cache"]);
+    expect(cleared.stderr).toContain(`Removed 3 cached test results from ${cacheDir}`);
+    expect(cleared.stderr).not.toContain("pass");
+    expect(takeRan(cwd)).toEqual([]);
+    expect(existsSync(cacheDir)).toBe(false);
+    expect(cleared.exitCode).toBe(0);
+
+    const again = await run(cwd, ["--clear-cache", "--cache"]);
+    expect(again.stderr).toContain("Removed 0 cached test results");
+    expect(again.exitCode).toBe(0);
+
+    const after = await run(cwd);
+    expect(takeRan(cwd).sort()).toEqual(["a", "b", "c"]);
+    expect(after.exitCode).toBe(0);
+
+    // What the cache did not put there stays, and so does the directory that holds it.
+    writeFileSync(join(cacheDir, "mine.txt"), "");
+    writeFileSync(join(cacheDir, "v2", "notes.txt"), "");
+    const kept = await run(cwd, ["--clear-cache"]);
+    expect(kept.stderr).toContain("Removed 3 cached test results");
+    expect((readdirSync(cacheDir, { recursive: true }) as string[]).sort()).toEqual([
+      "mine.txt",
+      "v2",
+      join("v2", "notes.txt"),
+    ]);
+    expect(kept.exitCode).toBe(0);
+  });
+
+  test("--clear-cache says so when there is no cache directory", async () => {
+    using dir = tempDir("test-cache-clear-none", loggedFixture);
+    const cleared = await run(String(dir), ["--clear-cache"], { BUN_TEST_CACHE_DIR: "0" });
+    expect(cleared.stderr).toContain("There is no test cache directory.");
+    expect(takeRan(String(dir))).toEqual([]);
+    expect(cleared.exitCode).toBe(0);
+  });
 });

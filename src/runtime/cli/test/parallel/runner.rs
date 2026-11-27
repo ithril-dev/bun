@@ -21,6 +21,7 @@ use super::coordinator::{Coordinator, abort_handler};
 use super::frame::{self, Frame};
 use super::worker::{SpawnContext, Worker};
 use crate::Command;
+use crate::cli::test::test_cache::SnapshotUse;
 use crate::cli::test::timings::Timings;
 use crate::test_command::{self, CommandLineReporter, TestCommand};
 use crate::test_runner::bun_test::FirstLast;
@@ -92,7 +93,7 @@ pub(crate) fn run_as_coordinator(
         }
         envps.push(env.map.to_envp());
     }
-    let mut argv = build_worker_argv(ctx)?;
+    let mut argv = build_worker_argv(ctx, reporter.cache.get().is_some())?;
 
     let runs_compiled_code = crate::cli::run_compiled::runs_compiled_code();
     let mut timings = reporter.timings.take();
@@ -150,7 +151,7 @@ pub(crate) fn run_as_coordinator(
         } else {
             DEFAULT_SCALE_UP_AFTER_MS
         },
-        test_records: if ctx.test_options.reporters.junit {
+        test_records: if ctx.test_options.reporters.junit || reporter.cache.get().is_some() {
             (0..n).map(|_| Default::default()).collect()
         } else {
             Vec::new()
@@ -287,7 +288,7 @@ impl Argv {
 /// (`--path-ignore-patterns`, `--changed`), `--reporter-outfile`,
 /// `--pass-with-no-tests`, `--parallel` itself — are intentionally not
 /// forwarded.
-fn build_worker_argv(ctx: &Command::ContextData) -> crate::Result<Argv> {
+fn build_worker_argv(ctx: &Command::ContextData, stores_results: bool) -> crate::Result<Argv> {
     let (opts, runtime) = (&ctx.test_options, &ctx.runtime_options);
 
     let mut argv = Argv::default();
@@ -295,6 +296,8 @@ fn build_worker_argv(ctx: &Command::ContextData) -> crate::Result<Argv> {
     argv.push(exe.as_bytes());
     argv.push(b"test");
     argv.push(b"--test-worker");
+    // `--cache` stores what each test of a file was, which a worker otherwise sends for a report only.
+    argv.flag("--test-worker-records", stores_results);
     // Not everything in the file has a flag below.
     argv.option("--config", opts.config_file.as_deref().map(BStr::new));
     argv.0.append(&mut execution_flags(ctx).0);
@@ -510,6 +513,7 @@ fn tick_until(vm: &VirtualMachine, mut is_over: impl FnMut() -> bool) {
 struct RunningFile {
     before: crate::test_runner::jest::Summary,
     before_unhandled: u32,
+    before_snapshots: SnapshotUse,
     started_ns: u64,
     resident_at_start: Option<ResidentAtStart>,
 }
@@ -548,6 +552,7 @@ impl RunningFile {
             wf.u32(growth.largest_child);
             wf.u32(growth.peak);
             wf.str(&first_loads);
+            wf.u32(SnapshotUse::of(reporter).unstorable_since(self.before_snapshots));
         });
     }
 }
@@ -596,6 +601,7 @@ fn run_files(
         let running = RunningFile {
             before: reporter.summary(),
             before_unhandled: reporter.jest.unhandled_errors_between_tests.get(),
+            before_snapshots: SnapshotUse::of(reporter),
             started_ns: bun_core::Timespec::now(bun_core::TimespecMockMode::ForceRealTime).ns(),
             resident_at_start: start_measuring_growth(vm, is_growth_written),
         };

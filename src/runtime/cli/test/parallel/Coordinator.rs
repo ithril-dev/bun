@@ -20,6 +20,7 @@ use crate::api::bun::process::Status as SpawnStatus;
 use crate::cli::run_compiled::log_first_time_in_test_run;
 use crate::cli::test::timings::Timings;
 use crate::test_command::CommandLineReporter;
+use crate::test_runner::jest::Summary;
 
 pub(crate) struct Coordinator<'a> {
     pub(crate) reporter: &'a CommandLineReporter,
@@ -516,16 +517,38 @@ impl<'a> Coordinator<'a> {
         let Some((free, since_ms)) = self.schedule.finish(slot, idx) else {
             return;
         };
+        let mut counted = Summary::default();
+        for counter in frame::counters(&mut counted) {
+            *counter = rd.u32();
+        }
         self.reporter.update_summary(|summary| {
-            for counter in frame::counters(summary) {
-                *counter += rd.u32();
+            for (total, of_file) in
+                (frame::counters(summary).into_iter()).zip(frame::counters(&mut counted))
+            {
+                *total += *of_file;
             }
         });
-        (self.reporter.jest.unhandled_errors_between_tests).update(|n| n + rd.u32());
+        let unhandled = rd.u32();
+        (self.reporter.jest.unhandled_errors_between_tests).update(|n| n + unhandled);
         let elapsed_ns = rd.u64();
         let (growth_of_worker, largest_child) = (rd.u32(), rd.u32());
         self.max_worker_peak_rss_mb = self.max_worker_peak_rss_mb.max(rd.u32());
         rd.str().clone_into(&mut self.workers[slot].first_loads);
+        let snapshot_use = rd.u32();
+        if let Some(cache) = self.reporter.cache.get() {
+            let tests = self
+                .test_records
+                .get(idx)
+                .map_or(&[][..], |file| &file.tests);
+            let path = self.schedule.path(idx);
+            cache.store_from_worker(path, counted, unhandled, elapsed_ns, snapshot_use, tests);
+            // Only a JUnit report reads them again.
+            if !self.reporter.jest.reports_to_junit
+                && let Some(file) = self.test_records.get_mut(idx)
+            {
+                file.tests = Vec::new();
+            }
+        }
         // Of the two views of the children, one sees the short-lived and one sees those that run at once.
         let growth = growth_of_worker + largest_child.max(self.take_highest_of_children(slot));
         if let Some(file) = self.test_records.get_mut(idx) {

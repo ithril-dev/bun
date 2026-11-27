@@ -935,6 +935,8 @@ pub(crate) struct JunitReporter {
     /// Unix time in milliseconds. The `timestamp` of every suite in the file.
     pub(crate) file_start_unix_ms: i64,
     pub(crate) properties_list_to_repeat_in_every_test_suite: Option<Box<[u8]>>,
+    /// The file whose suite begins next did not run: `--cache` replays its stored result.
+    pub(crate) next_file_is_cached: bool,
 
     pub(crate) suite_stack: Vec<SuiteInfo>,
     pub(crate) current_depth: u32,
@@ -1307,10 +1309,21 @@ impl JunitReporter {
                 self.generate_properties_list()?;
             }
 
-            if let Some(properties_list) = &self.properties_list_to_repeat_in_every_test_suite {
-                if !properties_list.is_empty() {
-                    self.contents.extend_from_slice(properties_list);
+            const END_OF_PROPERTIES: &[u8] = b"    </properties>\n";
+            let properties_list = (self
+                .properties_list_to_repeat_in_every_test_suite
+                .as_deref())
+            .unwrap_or(b"");
+            if self.next_file_is_cached {
+                match properties_list.strip_suffix(END_OF_PROPERTIES) {
+                    Some(open_list) => self.contents.extend_from_slice(open_list),
+                    None => self.contents.extend_from_slice(b"    <properties>\n"),
                 }
+                self.contents
+                    .extend_from_slice(b"      <property name=\"bun.cached\" value=\"true\" />\n");
+                self.contents.extend_from_slice(END_OF_PROPERTIES);
+            } else {
+                self.contents.extend_from_slice(properties_list);
             }
         }
 
@@ -1786,6 +1799,79 @@ pub(crate) struct ReportersConfig {
 }
 
 impl CommandLineReporter {
+    /// The named describe blocks around a test, outermost first, and its name.
+    fn write_test_title<'a, const DIM: bool>(
+        writer: &mut impl bun_io::Write,
+        scopes: impl Iterator<Item = &'a [u8]>,
+        label: &[u8],
+    ) {
+        let colors = Output::enable_ansi_colors_stderr();
+        for name in scopes.filter(|name| !name.is_empty()) {
+            let _ = writer.write_all(b" ");
+            if colors {
+                let prefix = if DIM {
+                    Output::pretty_fmt::<true>("<r><d>")
+                } else {
+                    Output::pretty_fmt::<true>("<r>")
+                };
+                let _ = writer.write_all(&prefix);
+                let _ = writer.write_all(name);
+                let _ = writer.write_all(&Output::pretty_fmt::<true>("<d>"));
+            } else {
+                let _ = writer.write_all(name);
+            }
+            let _ = writer.write_all(b" >");
+        }
+        if colors {
+            let label_prefix = if DIM {
+                Output::pretty_fmt::<true>("<r><d> ")
+            } else {
+                Output::pretty_fmt::<true>("<r><b> ")
+            };
+            let _ = writer.write_all(&label_prefix);
+            let _ = writer.write_all(label);
+            let _ = writer.write_all(&Output::pretty_fmt::<true>("<r>"));
+        } else {
+            let _ = writer.write_all(b" ");
+            let _ = writer.write_all(label);
+        }
+    }
+
+    /// Adds a skipped or todo test that `--cache` did not run to the lists that end a long run, with the line
+    /// that it printed when it ran.
+    pub(crate) fn repeat_cached_test(&self, test: &TestCaseReport<'_>) {
+        if self.reporters.dots || self.reporters.only_failures {
+            return;
+        }
+        let (to_repeat, dim) = match test.status.basic_result() {
+            bun_test::BasicResult::Skip => (&self.skips_to_repeat_buf, true),
+            bun_test::BasicResult::Todo => (&self.todos_to_repeat_buf, !self.jest.run_todo),
+            _ => return,
+        };
+        let colors = Output::enable_ansi_colors_stderr();
+        to_repeat.with_taken(|buf| {
+            let _ = buf.write_all(&fmt_status_text_line(test.status, colors));
+            let scopes = test.scopes.iter().map(|&(name, _)| name);
+            if dim {
+                Self::write_test_title::<true>(buf, scopes, test.name);
+            } else {
+                Self::write_test_title::<false>(buf, scopes, test.name);
+            }
+            if test.elapsed_ns > (bun::time::NS_PER_US * 10) {
+                let duration_ns = test.elapsed_ns;
+                let _ = write!(
+                    buf,
+                    " {}",
+                    Output::ElapsedFormatter {
+                        colors,
+                        duration_ns
+                    }
+                );
+            }
+            buf.push(b'\n');
+        });
+    }
+
     fn print_test_line<const DIM: bool>(
         status: bun_test::Execution::Result,
         buntest: &bun_test::BunTest,
@@ -1866,51 +1952,9 @@ impl CommandLineReporter {
                 _ => {}
             }
 
-            if Output::enable_ansi_colors_stderr() {
-                for i in 0..scopes.len() {
-                    let index = (scopes.len() - 1) - i;
-                    let name: &[u8] = scopes[index].base.name.as_deref().unwrap_or(b"");
-                    if name.is_empty() {
-                        continue;
-                    }
-                    let _ = writer.write_all(b" ");
-
-                    let prefix = if DIM {
-                        Output::pretty_fmt::<true>("<r><d>")
-                    } else {
-                        Output::pretty_fmt::<true>("<r>")
-                    };
-                    let _ = writer.write_all(&prefix);
-                    let _ = writer.write_all(name);
-                    let _ = writer.write_all(&Output::pretty_fmt::<true>("<d>"));
-                    let _ = writer.write_all(b" >");
-                }
-            } else {
-                for i in 0..scopes.len() {
-                    let index = (scopes.len() - 1) - i;
-                    let name: &[u8] = scopes[index].base.name.as_deref().unwrap_or(b"");
-                    if name.is_empty() {
-                        continue;
-                    }
-                    let _ = writer.write_all(b" ");
-                    let _ = writer.write_all(name);
-                    let _ = writer.write_all(b" >");
-                }
-            }
-
-            if Output::enable_ansi_colors_stderr() {
-                let label_prefix = if DIM {
-                    Output::pretty_fmt::<true>("<r><d> ")
-                } else {
-                    Output::pretty_fmt::<true>("<r><b> ")
-                };
-                let _ = writer.write_all(&label_prefix);
-                let _ = writer.write_all(display_label);
-                let _ = writer.write_all(&Output::pretty_fmt::<true>("<r>"));
-            } else {
-                let _ = writer.write_all(b" ");
-                let _ = writer.write_all(display_label);
-            }
+            let scope_names =
+                (scopes.iter().rev()).map(|scope| scope.base.name.as_deref().unwrap_or(b""));
+            Self::write_test_title::<DIM>(writer, scope_names, display_label);
 
             // Print attempt count if test was retried (attempts > 1)
             if attempts > 1 {
@@ -2162,7 +2206,9 @@ impl CommandLineReporter {
         }
         let formatted_line = &output_buf[initial_length..];
 
-        let report = this.jest.reports_to_junit.then(|| {
+        let cache = this.cache.get();
+        let is_recorded = this.jest.reports_to_junit || this.jest.records_tests || cache.is_some();
+        let report = is_recorded.then(|| {
             let failure = sequence.failure.take();
             let earlier = sequence.earlier_failures.take();
             Self::test_case_report(
@@ -2175,6 +2221,9 @@ impl CommandLineReporter {
             let _ = Output::error_writer().write_all(formatted_line);
             if let Some(report) = &report {
                 this.with_junit(|junit| junit.record_test_case(report).expect("oom"));
+                if let Some(cache) = cache {
+                    cache.record_test(report);
+                }
             }
         }
 
@@ -2649,6 +2698,13 @@ impl TestCommand {
             Output::flush();
         }
 
+        if ctx.test_options.clear_cache && !ctx.test_options.test_worker {
+            // A relative `BUN_TEST_CACHE_DIR` is relative to the working directory.
+            FileSystem::init(None)?;
+            TestCache::clear();
+            Global::exit(0);
+        }
+
         // `exec()` never returns before process exit, so the heap allocation
         // outlives all observers.
         let mut env_loader: Box<DotEnv::Loader> = Box::new(DotEnv::Loader::init());
@@ -2714,6 +2770,7 @@ impl TestCommand {
                 environment: ctx.test_options.environment,
                 coverage_skips_test_files: ctx.test_options.coverage.skip_test_files,
                 reports_to_junit: ctx.test_options.reporters.junit,
+                records_tests: ctx.test_options.test_worker && ctx.test_options.test_worker_records,
                 // `test_filter_regex` is an erased `*mut RegularExpression` (see
                 // options_types::context).
                 filter_regex: ctx
@@ -3189,35 +3246,40 @@ impl TestCommand {
                 }
             }
 
+            // Before a worker starts: the workers get the files that are left.
+            let misses;
+            let files_to_run: &[Interned] = match reporter.cache.get() {
+                Some(cache) => {
+                    misses = cache.replay_hits(reporter, test_files);
+                    &misses
+                }
+                None => test_files,
+            };
             if ctx.test_options.parallel > 0 {
                 run_compiled::log_step_of_test_run(format_args!(
                     "{} test files are to run",
-                    test_files.len()
+                    files_to_run.len()
                 ));
-                ran_parallel = ParallelRunner::run_as_coordinator(
-                    reporter,
-                    vm,
-                    test_files,
-                    &mut *ctx,
-                    &mut coverage_options,
-                )?;
+                ran_parallel = !files_to_run.is_empty()
+                    && ParallelRunner::run_as_coordinator(
+                        reporter,
+                        vm,
+                        files_to_run,
+                        &mut *ctx,
+                        &mut coverage_options,
+                    )?;
             } else {
                 // SAFETY: `vm.transpiler.env` is the process-lifetime DotEnv loader pointer.
                 ParallelRunner::set_ids_without_workers(unsafe { &mut *vm.transpiler.get().env });
             }
             if !ran_parallel {
                 crate::run_command::start_profilers(vm, ctx);
-                let misses;
-                let files_to_run: &[Interned] = match reporter.cache.get() {
-                    Some(cache) => {
-                        misses = cache.replay_hits(reporter, test_files);
-                        &misses
-                    }
-                    None => test_files,
-                };
                 if !files_to_run.is_empty() {
                     Self::run_all_tests(reporter, vm, files_to_run);
                 }
+            }
+            if let Some(cache) = reporter.cache.get() {
+                cache.trim();
             }
         }
 
@@ -3242,6 +3304,12 @@ impl TestCommand {
             && let Some(scan) = &changed_scan
         {
             for path in scan.module_graph_files() {
+                vm.add_to_watcher_if_needed(path);
+            }
+        }
+        // A file that `--cache` did not run was not loaded either. After the run, for the same reason.
+        if let Some(cache) = reporter.cache.get() {
+            for path in cache.inputs() {
                 vm.add_to_watcher_if_needed(path);
             }
         }
