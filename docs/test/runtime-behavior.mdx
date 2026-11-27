@@ -369,6 +369,59 @@ However, this means:
 - One test crash can affect others
 - No true parallelization of individual tests
 
+### Caching test results
+
+<Note>Experimental. The cache doesn't yet track everything a test can depend on. Read the limits below before you rely on it.</Note>
+
+With `--cache`, Bun skips a test file that passed in an earlier run if nothing it depends on has changed since, the way `go test` does for packages:
+
+```bash terminal icon="terminal"
+bun test --cache
+```
+
+```txt
+math.test.ts (cached) 12 pass
+api.test.ts (cached) 6 pass, 1 skip
+
+parser.test.ts:
+(pass) parses an empty file
+
+ 19 pass
+  1 skip
+  0 fail
+Ran 20 tests across 3 files (2 cached).
+```
+
+A cached file is not loaded: its tests, its hooks and the hooks that a preload registers for it don't run, and nothing it printed is shown again. Its counts go into the totals, and it counts as passed for the exit code.
+
+A file's result is stored only if every test in it passed (skipped and `todo` tests are fine) and no error was thrown between tests. A file with a failure runs again every time.
+
+A stored result is used when all of these are the same as in the run that stored it:
+
+- the test file, and every local file it imports with a static `import`, `require()` or `import()` of a constant path, transitively
+- the file's path relative to the project root
+- the Bun version and platform
+- the flags that change how tests run, such as `-t`, `--timeout`, `--todo`, `--only`, `--isolate`, `--seed`, `--retry`, `--preload` and `--define`
+
+**Not tracked yet.** A change to any of these does not make a cached file run again. Run without `--cache`, or pass `--no-cache`, after changing one:
+
+- files a test reads at runtime (`fs.readFileSync`, `Bun.file`, fixtures) and modules it imports by a computed path
+- environment variables and `.env` files
+- installed packages (`node_modules`, the lockfile) and workspace packages
+- `bunfig.toml`, `tsconfig.json` and `package.json`
+- the contents of preload scripts
+- anything outside the project: the network, databases, the clock
+
+A file that calls `toMatchSnapshot()` always runs, because the `.snap` file isn't tracked either. So does a file that uses `describe.shuffle`, unless you pass `--seed`.
+
+Without `--isolate`, test files share one global object. If one file relies on state that another leaves behind, skipping the other can change its result.
+
+The cache is not used, and the run behaves as if `--cache` wasn't given, with `--coverage`, `--update-snapshots`, `--rerun-each`, `--randomize` without `--seed`, `--parallel`, `--watch`, `--reporter=junit`, `--aot`, `--inspect` and the profiler flags.
+
+Results are stored in Bun's cache directory (`$XDG_CACHE_HOME/bun/@test@`, `~/Library/Caches/bun/@test@` on macOS, or `~/.bun/install/cache/@test@`). Set `BUN_TEST_CACHE_DIR` to use another directory. Entries hold no absolute path, so two checkouts of a project share them. It's always safe to delete the directory.
+
+To turn the cache on for a project, set [`cache = true`](/test/configuration#cache) under `[test]` in `bunfig.toml`. `--no-cache` turns it off for one run.
+
 ### Memory Management
 
 ```bash terminal icon="terminal"

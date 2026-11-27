@@ -970,7 +970,7 @@ pub(crate) const TEST_ONLY_PARAMS: &[ParamType] = &[
         "--changed <STR>?                 Only run test files affected by changed files according to git. Optionally pass a commit or branch to compare against."
     ),
     parse_param!(
-        "--cache                          Skip test files that passed before and whose inputs (the file, the modules it imports, flags) have not changed since."
+        "--cache                          Experimental: skip test files that passed before if they, the local modules they import and the flags are unchanged. Other inputs are not tracked yet."
     ),
     parse_param!(
         "--no-cache                       Run every test file, even with 'cache = true' in bunfig.toml."

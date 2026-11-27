@@ -333,6 +333,19 @@ Re-run each test file multiple times to identify flaky tests:
 rerunEach = 3
 ```
 
+#### cache
+
+<Note>Experimental. See [Caching test results](/test/runtime-behavior#caching-test-results) for what the cache tracks and what it doesn't.</Note>
+
+Skip test files that passed before and whose inputs haven't changed:
+
+```toml title="bunfig.toml" icon="settings"
+[test]
+cache = true
+```
+
+The `--cache` and `--no-cache` CLI flags override this setting.
+
 #### clearMocks, mockReset, restoreMocks, unstubEnvs, unstubGlobals
 
 Clean up the previous test's mocks and stubs. The cleanup runs before each test and each retry, ahead of the `beforeEach` hooks. The option names and the order they run in are the same as Vitest's:

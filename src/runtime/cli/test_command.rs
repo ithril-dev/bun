@@ -1771,6 +1771,9 @@ pub(crate) struct CommandLineReporter {
     pub(crate) timings: Cell<Option<Box<Timings>>>,
     update_timings: bool,
     is_shard: bool,
+
+    /// `--cache`: set once the keys of the run's files are known.
+    pub(crate) cache: OnceCell<TestCache::Cache>,
 }
 
 pub(crate) struct ReportersConfig {
@@ -2223,12 +2226,16 @@ impl CommandLineReporter {
         let files = summary_.files;
 
         pretty_error!(
-            "Ran {} test{} across {} file{}. ",
+            "Ran {} test{} across {} file{}",
             tests,
             if tests == 1 { "" } else { "s" },
             files,
             if files == 1 { "" } else { "s" }
         );
+        match self.cache.get().map_or(0, TestCache::Cache::hits) {
+            0 => pretty_error!(". "),
+            hits => pretty_error!(" <d>({} cached)<r>. ", hits),
+        }
 
         Output::print_start_end(bun::start_time(), bun::time::nano_timestamp());
     }
@@ -2752,6 +2759,7 @@ impl TestCommand {
             ),
             update_timings: ctx.test_options.update_timings,
             is_shard: ctx.test_options.shard.is_some(),
+            cache: OnceCell::new(),
         }));
 
         // The worker's environment already holds the coordinator's env file values, and `BUN_OPTIONS` in it can carry `--env-file`.
@@ -3160,8 +3168,8 @@ impl TestCommand {
             vm.run_with_api_lock(|| Self::run_event_loop_for_watch(vm));
         }
 
-        if TestCache::is_enabled(ctx) && !test_files.is_empty() {
-            let _ = TestCache::compute_keys(&ctx, vm, changed_scan.as_ref(), test_files);
+        if let Some(cache) = TestCache::Cache::begin(&ctx, vm, changed_scan.as_ref(), test_files) {
+            let _ = reporter.cache.set(cache);
         }
 
         let mut coverage_options: CodeCoverageOptions = ctx.test_options.coverage.clone();
@@ -3201,7 +3209,17 @@ impl TestCommand {
             }
             if !ran_parallel {
                 crate::run_command::start_profilers(vm, ctx);
-                Self::run_all_tests(reporter, vm, test_files);
+                let misses;
+                let files_to_run: &[Interned] = match reporter.cache.get() {
+                    Some(cache) => {
+                        misses = cache.replay_hits(reporter, test_files);
+                        &misses
+                    }
+                    None => test_files,
+                };
+                if !files_to_run.is_empty() {
+                    Self::run_all_tests(reporter, vm, files_to_run);
+                }
             }
         }
 
@@ -3675,21 +3693,30 @@ impl TestCommand {
 
                 let isolate = vm.test_isolation_enabled.get();
 
+                let run = |file_name: &Interned, first_last: bun_test::FirstLast| {
+                    let started = bun::time::milli_timestamp();
+                    let cache = reporter.cache.get();
+                    let before = cache.map(|cache| cache.before_file(reporter));
+                    if let Err(err) =
+                        TestCommand::run(reporter, vm, file_name.as_bytes(), first_last)
+                    {
+                        handle_top_level_test_error_before_javascript_start(&err);
+                    }
+                    if let (Some(cache), Some(before)) = (cache, before) {
+                        cache.after_file(reporter, file_name.as_bytes(), before);
+                    }
+                    reporter.record_timing(file_name.as_bytes(), started);
+                };
+
                 if files.len() > 1 {
                     for (i, file_name) in files[0..files.len() - 1].iter().enumerate() {
-                        let started = bun::time::milli_timestamp();
-                        if let Err(err) = TestCommand::run(
-                            reporter,
-                            vm,
-                            file_name.as_bytes(),
+                        run(
+                            file_name,
                             bun_test::FirstLast {
                                 first: isolate || i == 0,
                                 last: isolate,
                             },
-                        ) {
-                            handle_top_level_test_error_before_javascript_start(&err);
-                        }
-                        reporter.record_timing(file_name.as_bytes(), started);
+                        );
                         reporter.jest.default_timeout_override.set(u32::MAX);
                         Global::mimalloc_cleanup(false);
                         if isolate {
@@ -3704,20 +3731,13 @@ impl TestCommand {
                     }
                 }
 
-                let last = files[files.len() - 1];
-                let started = bun::time::milli_timestamp();
-                if let Err(err) = TestCommand::run(
-                    reporter,
-                    vm,
-                    last.as_bytes(),
+                run(
+                    &files[files.len() - 1],
                     bun_test::FirstLast {
                         first: isolate || files.len() == 1,
                         last: true,
                     },
-                ) {
-                    handle_top_level_test_error_before_javascript_start(&err);
-                }
-                reporter.record_timing(last.as_bytes(), started);
+                );
             }
         }
 

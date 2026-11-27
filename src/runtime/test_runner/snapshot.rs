@@ -100,6 +100,8 @@ pub(crate) struct Snapshots {
     pub(crate) added: usize,
     pub(crate) passed: usize,
     pub(crate) failed: usize,
+    /// Matchers that compared with a file on disk, which an inline snapshot does not.
+    pub(crate) read_from_disk: usize,
 
     /// The file's text. Kept only for Bun's format, where new entries are appended to it.
     file_buf: Vec<u8>,
@@ -123,6 +125,7 @@ impl Snapshots {
             added: 0,
             passed: 0,
             failed: 0,
+            read_from_disk: 0,
             file_buf: Vec::new(),
             values: StringArrayHashMap::new(),
             counts: StringHashMap::new(),
@@ -366,6 +369,7 @@ impl Snapshots {
         received: &[u8],
         hint: &[u8],
     ) -> Result<Outcome, Error> {
+        self.read_from_disk += 1;
         let format = self.format_of(expect)?;
         if format == Format::Bun {
             self.open_to_append()?;
@@ -612,6 +616,7 @@ impl Snapshots {
             return FileOutcome::IsSnapshotFile;
         }
 
+        self.read_from_disk += 1;
         let saved = match bun_sys::File::read_from(bun_sys::Fd::cwd(), path) {
             Ok(saved) => Some(saved),
             Err(err) if err.get_errno() == bun_sys::Errno::ENOENT => None,
@@ -702,6 +707,10 @@ impl Snapshots {
         bun_sys::File::make_open(path.as_bytes(), bun_sys::O::WRONLY | bun_sys::O::CREAT | bun_sys::O::TRUNC, 0o644)
             .and_then(|file| file.write_all(&contents))
             .map_err(|_| Error::FailedToWriteSnapshotFile)
+    }
+
+    pub(crate) fn inline_snapshots_to_write_count(&self) -> usize {
+        (self.inline_snapshots_to_write.values().iter()).map(|file| file.snapshots.len()).sum()
     }
 
     pub(crate) fn add_inline_snapshot_to_write(
