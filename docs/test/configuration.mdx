@@ -346,6 +346,18 @@ cache = true
 
 The `--cache` and `--no-cache` CLI flags override this setting.
 
+#### cacheEnv
+
+With `cache`, a result is reused only while a fixed set of environment variables (`NODE_ENV`, `TZ`, `CI`, `LANG`, `LC_*`, `FORCE_COLOR`, `NO_COLOR`, `NODE_*`, `BUN_*`) has the same values. List the other variables your tests read, by name or by glob, so that a change to one runs the tests again:
+
+```toml title="bunfig.toml" icon="settings"
+[test]
+cache = true
+cacheEnv = ["DATABASE_URL", "FEATURE_*"]
+```
+
+A variable that isn't listed is not tracked: changing it does not make a cached file run again.
+
 #### clearMocks, mockReset, restoreMocks, unstubEnvs, unstubGlobals
 
 Clean up the previous test's mocks and stubs. The cleanup runs before each test and each retry, ahead of the `beforeEach` hooks. The option names and the order they run in are the same as Vitest's:

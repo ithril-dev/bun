@@ -394,25 +394,40 @@ Ran 20 tests across 3 files (2 cached).
 
 A cached file is not loaded: its tests, its hooks and the hooks that a preload registers for it don't run, and nothing it printed is shown again. Its counts go into the totals, and it counts as passed for the exit code.
 
-A file's result is stored only if every test in it passed (skipped and `todo` tests are fine) and no error was thrown between tests. A file with a failure runs again every time.
+A file's result is stored only if every test in it passed (skipped and `todo` tests are fine), no error was thrown between tests, and no test passed only after a retry (`--retry`, `{ retry }`). A file with a failure runs again every time.
 
 A stored result is used when all of these are the same as in the run that stored it:
 
-- the test file, and every local file it imports with a static `import`, `require()` or `import()` of a constant path, transitively
+- the test file, and every local file it imports with a static `import`, `require()` or `import()` of a constant path, transitively. That includes files reached through tsconfig `paths`, package.json `imports` (`#name`), and packages that are source of the project: workspace packages and packages linked with `bun link`
 - the file's path relative to the project root
+- the lockfile (`bun.lock`, `bun.lockb`, `package-lock.json`, `yarn.lock` or `pnpm-lock.yaml`, in the nearest directory that has one), which stands for everything in `node_modules`
+- `bunfig.toml` (the project's, the one `--config` names, and your global one)
+- every `package.json`, `tsconfig.json` and `jsconfig.json` in the directories of those files and above them, the files a tsconfig `extends`, and the file of `--tsconfig-override`
+- preload scripts (`--preload`, `[test] preload`) and what they import
+- the `.env` files Bun loads (`.env`, `.env.test`, `.env.local` and the others), and the files of `--env-file`
+- the environment variables `NODE_ENV`, `TZ`, `CI`, `LANG`, `LC_*`, `FORCE_COLOR`, `NO_COLOR`, `NODE_*` and `BUN_*`, plus the ones you list in [`cacheEnv`](/test/configuration#cacheenv)
+- the file's snapshot file, `__snapshots__/<file>.snap`
 - the Bun version and platform
 - the flags that change how tests run, such as `-t`, `--timeout`, `--todo`, `--only`, `--isolate`, `--seed`, `--retry`, `--preload` and `--define`
 
+**Never cached.** Bun runs these files every time, because it can't tell what they load:
+
+- a file that has, anywhere in what it imports, an `import()`, `require()` or `require.resolve()` of a computed path, an `import.meta.glob()`, a macro, or an import that can't be resolved
+- a file that imports a package from `node_modules` in a project with no lockfile
+- a file that calls `toMatchFileSnapshot()`, and a file that uses `describe.shuffle` unless you pass `--seed`
+- every file, if a preload script is one of the above
+
+A run that writes a snapshot (a new `toMatchSnapshot()` or `toMatchInlineSnapshot()`) isn't stored. The next run is.
+
 **Not tracked yet.** A change to any of these does not make a cached file run again. Run without `--cache`, or pass `--no-cache`, after changing one:
 
-- files a test reads at runtime (`fs.readFileSync`, `Bun.file`, fixtures) and modules it imports by a computed path
-- environment variables and `.env` files
-- installed packages (`node_modules`, the lockfile) and workspace packages
-- `bunfig.toml`, `tsconfig.json` and `package.json`
-- the contents of preload scripts
-- anything outside the project: the network, databases, the clock
+- files a test reads at runtime (`fs.readFileSync`, `Bun.file`, fixtures)
+- environment variables that aren't in the list above or in `cacheEnv`
+- the contents of `node_modules` when the lockfile hasn't changed (a package edited or patched by hand)
+- modules loaded in ways the list above doesn't name: `import.meta.resolve()`, `Bun.resolveSync()`, `createRequire()`, `mock.module()` with a computed name, plugins
+- anything outside the project: the network, databases, the clock, child processes
 
-A file that calls `toMatchSnapshot()` always runs, because the `.snap` file isn't tracked either. So does a file that uses `describe.shuffle`, unless you pass `--seed`.
+To see why a file ran, set `BUN_DEBUG_TEST_CACHE=1`. Bun then prints a line per file to stderr: `cache hit`, `cache miss <file> (no entry)`, `cache skip <file> (<why it can't be cached>)`, `cache store`, or `cache nostore <file> (<why its result wasn't stored>)`.
 
 Without `--isolate`, test files share one global object. If one file relies on state that another leaves behind, skipping the other can change its result.
 

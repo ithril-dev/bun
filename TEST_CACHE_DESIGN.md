@@ -1,6 +1,6 @@
 # `bun test --cache`: Go-style test result cache
 
-Status: phases 1 and 2 implemented (flags, cache dir, shared scan, key computation; clean passes are stored and replayed in serial runs). Phases 3 to 5 are not: until phase 3 the key lacks the lockfile, bunfig, tsconfig, preload contents, env and `.snap` files (§7). Branch `test-cache`.
+Status: phases 1 to 3 implemented (flags, cache dir, scan, key computation; clean passes are stored and replayed in serial runs; the key covers every input that can be known before a file runs, and a file whose inputs cannot all be named is never cached). Phases 4 and 5 are not: `--parallel`, `--watch` and JUnit still bypass, and what a test reads at run time (files, env vars outside the list) is not tracked (§7). Branch `test-cache`.
 
 Code references were last checked against the tree at the merge with upstream main `6d8b00cba6` (Rust nightly 2026-11-14, `bun_test_schedule`, the rewritten `--parallel` coordinator).
 
@@ -11,7 +11,7 @@ Code references were last checked against the tree at the merge with upstream ma
 - **Unit = one test file.** A file is a hit or a miss as a whole. Individual tests are never cached.
 - **Key = hash of every input of the file** (its path relative to the project root, sources it imports, dependency versions, Bun build, flags, config, snapshots, selected env vars; later, files and env vars it read at run time).
 - **Hit:** the file is not loaded. One compact line is printed for it, `path/file.test.ts (cached) 12 pass`, and its counts go into the summary. The console output of its tests is not replayed.
-- **Store only clean passes.** A file is stored only when it loaded, had `fail == 0`, had no unhandled errors between tests, ran at least one test, and read nothing the key lacks: no snapshot file, no inline snapshot waiting to be written, no drawn seed (`describe.shuffle` without `--seed`). Failing files always run again, the same as in Go.
+- **Store only clean passes.** A file is stored only when it loaded, had `fail == 0`, had no unhandled errors between tests, ran at least one test, retried no test, and read nothing the key lacks: no `toMatchFileSnapshot()` file, no snapshot written during the run (file or inline), no drawn seed (`describe.shuffle` without `--seed`). Failing files always run again, the same as in Go.
 - **Opt-in for now:** `--cache` / `[test] cache = true`. `--no-cache` turns it off. `BUN_TEST_CACHE_DIR` moves the cache.
 
 skip and todo: a file with `test.skip` / `test.todo` tests is still cached when nothing failed. Those tests are fixed by the file's source, which is part of the key, so a replay shows the same skip/todo counts. Go does the same with `t.Skip`. `--todo` changes which tests run, so it is part of the key.
@@ -73,11 +73,11 @@ skip and todo: a file with `test.skip` / `test.todo` tests is still cached when 
 | `bun test --no-cache` | Turn it off, even if bunfig turns it on. Wins over everything. |
 | `[test] cache = true` | Turn it on from bunfig. Applies only if neither flag was given. |
 | `BUN_TEST_CACHE_DIR=<dir>` | Cache root. `""` or `0` turns caching off, the same convention as `BUN_RUNTIME_TRANSPILER_CACHE_PATH`. |
-| `[test] cacheEnv = ["DATABASE_URL", …]` (phase 3) | Extra env vars that join the key. |
-| `BUN_DEBUG_TEST_CACHE=1` (testing/debugging hook, all builds) | With caching on, print to stderr `cache dir <dir>`, one `cache key <relative path> <hex or ->` line per test file, `cache hit <relative path>` and `cache store <relative path>`; or, when a flag bypasses the cache (§6), only `cache bypass <flag>`. Nothing is printed when caching is off. |
+| `[test] cacheEnv = ["DATABASE_URL", "FEATURE_*"]` | Extra env vars that join the key, by name or glob (`bun_glob`), on top of the built-in list (§4.5). |
+| `BUN_DEBUG_TEST_CACHE=1` (testing/debugging hook, all builds) | With caching on, print to stderr `cache dir <dir>`, one `cache key <relative path> <hex or ->` line per test file, and why each file did what it did: `cache skip <path> (<why it has no key>)`, `cache hit <path>`, `cache miss <path> (no entry \| the entry is not valid \| the run would count too many tests)`, `cache store <path>`, `cache nostore <path> (<why>)`; or, when a flag bypasses the cache (§6), only `cache bypass <flag>`. Nothing is printed when caching is off, and normal output is unchanged. |
 | `bun test --clear-cache` or similar (later) | Delete the cache, like `go clean -testcache`. |
 
-`TestOptions` has `cache: Option<bool>` (CLI sets `Some`, bunfig fills only `None`); phase 3 adds `cache_env: Vec<Box<[u8]>>`. A `--parallel` worker ignores the option: only the coordinator touches the cache.
+`TestOptions` has `cache: Option<bool>` (CLI sets `Some`, bunfig fills only `None`) and `cache_env: Vec<Box<[u8]>>`. A `--parallel` worker ignores the option: only the coordinator touches the cache.
 
 Output on a hit, default reporter (decided: Go style, one line per file, no per-test lines and no replay of console output):
 
@@ -108,51 +108,90 @@ Known gap: with more than 20 passes the summary repeats the names of skipped/tod
 Each input is hashed with SHA-256 (`bun_sha_hmac::sha::SHA256`; collision resistance matters because a false hit hides a failure, and the cache is meant to be shareable between machines; xxhash64/wyhash are fine for in-memory memoization only). Every field is length-prefixed, so two different input lists cannot produce the same byte stream.
 
 ```
-global_key = H("bun-test-cache v1"
+global_key = H("bun-test-cache v2"
                , bun version + GIT_SHA
-               , self-exe size + mtime                       [debug builds only]
                , os, arch
-               , execution flags (§4.3)
-               , hash(bunfig files), hash(lockfile), hash(tsconfig/package.json set)  [phase 3]
-               , hash(preload closure)                                              [phase 3]
-               , hash(env allowlist values), hash(loaded .env files)                [phase 3])
+               , self-exe size + mtime                       [debug builds only]
+               , execution flags (§4.3), end
+               , bunfig: H(./bunfig.toml or the --config file) or "absent", H(global .bunfig.toml) or "absent"
+               , lockfiles: [(name, H(contents))] of the nearest directory that has one, end
+               , --tsconfig-override: [(relpath, H or "absent")] of the file and its `extends` chain, end
+               , per preload: its dependency record (below), or a marker if it is a file in node_modules, end
+               , .env files: (name, H or "absent") for the 8 default names, then for each --env-file, end
+               , sorted [(name, value)] of the tracked env vars (§4.5), end)
+
+dependency record of an entry point =
+                 its path relative to the project root
+               , sorted [(relpath, H(contents))] of its static import closure (itself included)
+               , sorted [(relpath, H or "absent")] of the configuration files of that closure (§4.6), end
 
 file_key   = H(global_key
-               , path of the test file relative to the project root
-               , sorted [(relpath, H(contents))] of the file's static import closure (the test file included)
-               , H(snapshot file or "absent")                                       [phase 3])
+               , dependency record of the test file
+               , H(__snapshots__/<file>.snap) or "absent")
 ```
 
-Paths are relative to the project root (`FileSystem::top_level_dir`) and written with `/`. **No absolute path enters the key** (decided), so the same project checked out elsewhere, or on another machine with the same Bun build, produces the same keys and can share a cache. A dependency outside the root appears as `../…`.
+`"absent"` is a marker no hash can equal, so a file that appears or disappears changes the key. Changing the layout means bumping `KEY_FORMAT` (`v1` → `v2` in phase 3); the entry format and the `v1/` directory did not change, old entries are simply never looked up again.
+
+Paths are relative to the project root (`FileSystem::top_level_dir`) and written with `/`. **No absolute path enters the key** (decided), so the same project checked out elsewhere, or on another machine with the same Bun build, produces the same keys and can share a cache. A dependency outside the root appears as `../…`. Where `--config` points is not hashed, only what the file says.
 
 Debug builds (decided) add the size and mtime of the running executable, because a rebuilt `bun-debug` has the same version and SHA as the one before it.
 
 The closure is computed on the owned graph of `ModuleGraphScan`, forward along `imports`. Content hashes come from `Source.contents`, which the scan already has in memory. A source whose contents the scan does not hold (it failed to parse, or the parser returned an empty AST) is read from disk instead; if that fails it has no hash. Each source is hashed once. The per-entry closure is a plain DFS; if profiling shows it matters, condense SCCs later.
 
-**An uncacheable file** gets `file_key = None`: it always runs and is never stored. A file is uncacheable when (phase 3):
-- a local import was unresolved (`ImportRecord.flags` `WAS_UNRESOLVED` on a relative/absolute specifier);
-- a dynamic `import()` / `require()` has a non-literal argument. This needs a parser flag, because `E::Import` with a non-constant `expr` creates no import record (see risk R2);
-- it is not in the graph at all, or a file in its closure could not be hashed (**phase 1 already does these two**);
-- an imported asset is not hashable.
+**An uncacheable file** has no key: it always runs and is never stored, and `BUN_DEBUG_TEST_CACHE` prints `cache skip <file> (<reason>)`. A file is uncacheable when anything in its closure, or in the closure of a preload (then every file is):
+- has an import that was not resolved (`ImportRecordFlags::WAS_UNRESOLVED`), even inside `try`/`catch`: the missing file may appear;
+- has an `import()`, `require()` or `require.resolve()` whose argument is not a string literal. Such a call creates no import record. Every one of them goes through `P::check_dynamic_specifier` (or the branch of `e_import` that leaves the call as written), which now sets `Ast::has_dynamic_specifier` → `BundledAst` flag `HAS_DYNAMIC_SPECIFIER`. `cond ? "a" : "b"` is still followed: the parser splits it into two literal imports;
+- uses `import.meta.glob()` or a macro: the existing `Ast::depends_on_more_than_source`, now also a `BundledAst` flag. The glob is expanded at parse time from a directory listing, which is not an input;
+- imports a package that stays external (resolves into `node_modules`, or does not resolve) **and there is no lockfile** (decided: the simplest safe option; hashing `node_modules/<pkg>/package.json` versions would be a second source of truth for what the lockfile says);
+- has a module for which the scan logged an error (`Untracked::HasErrors`, by the file of each error in the scan's `Log`): the scan parses as a bundler does, and if it rejects a file that the runtime accepts, that file's imports are not in the graph;
+- is not in the graph at all, or a file in its closure or one of its configuration files could not be read.
 
-### 4.2 Shared scan with `--changed`
+The whole run is uncacheable when a preload is not found, the scan fails, or there is no cache directory.
 
-Phase 1 pulled the scanner out of `ChangedFilesFilter::filter` into `ModuleGraphScan` (`src/runtime/cli/test/ModuleGraphScan.rs`, §2.1). `--changed` and `--cache` share **one** scan per run when both are given: `filter` returns the scan it ran (over every discovered test file, with content hashes when caching is on) and the key computation reuses it. When `--changed` did not scan (flag absent, or its early exits), the cache scans the files that are left after `--changed` and `--shard`. In phase 3 the preload files become extra entry points so their closure is known (upstream PR #49350 does the same for `--changed`, see §10).
+Not detected (phase 5, run-time module tracking): `import.meta.resolve()`, `Bun.resolveSync()`, `createRequire()(x)`, `require` passed around as a value, `mock.module(x)` with a computed name, plugins.
+
+### 4.5 Environment (decided in phase 3)
+
+Hashing every variable would make the cache useless across shells and CI jobs; hashing none is unsafe. So:
+
+- **Always tracked:** `NODE_ENV`, `TZ`, `CI`, `LANG`, `LC_*`, `FORCE_COLOR`, `NO_COLOR`, `NODE_*` (`NODE_PATH`, `NODE_OPTIONS`, …) and `BUN_*`, except `BUN_TEST_CACHE_DIR` and `BUN_DEBUG_TEST_CACHE`, which say where the cache is and not what a test does.
+- **User list:** `[test] cacheEnv`, names or globs.
+- **Values come from the loader's map** (`vm.transpiler.env`), i.e. the process environment after the `.env` files were applied, so a tracked variable set in `.env` counts with its effective value. A variable that is unset differs from one set to `""`.
+- **`.env` files:** all eight names Bun can auto-load (`.env`, `.env.local`, `.env.{development,production,test}`, `.env.{…}.local`) are hashed, present or absent, whatever `NODE_ENV` is, plus every `--env-file` (`Loader::custom_file_names`). This is a superset of what one run loads: a file that appears is seen without re-deriving the loader's rules, at the price of a miss when an unused `.env.production` changes. A variable defined in a `.env` file is therefore tracked through the file even if its name is not in the list.
+- **Not tracked until phase 5:** a variable that tests read but that is neither in the built-in list nor in `cacheEnv` nor defined in a `.env` file. The user docs say so.
+
+### 4.6 Configuration files
+
+Per dependency record, not global: for every directory that holds a module of the closure, and every directory above it up to the filesystem root (the resolver walks that far), `package.json`, `tsconfig.json` and `jsconfig.json` are hashed when they exist, plus every file in the `extends` chain of those tsconfigs (`Resolver::tsconfig_extends_chain`, which repeats what `load_tsconfig` merges; an extended file that is missing is hashed as absent). So editing `packages/a/tsconfig.json` misses only the test files with a module under `packages/a`. The whole file is hashed, not just `type` / `imports` / `exports` / `paths`: simpler, and a false miss on a `scripts` edit is cheap. `--tsconfig-override` replaces per-directory tsconfigs at run time and is global (above).
+
+Bunfig is global: the project file (or `--config`) and the user's `.bunfig.toml`.
+
+### 4.7 Packages, workspaces and links
+
+- **`node_modules`** is represented by the lockfile: `bun.lock`, `bun.lockb`, `package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`, all that exist in the nearest directory (from the project root upward) that has at least one. Contents of `node_modules` are assumed to match it; a package patched by hand without a lockfile change is not seen (documented).
+- **Local packages are followed, not hashed by version.** The cache's scan runs the resolver with `Packages::ExternalInNodeModules` (new; `PackagesOption` has the same variant so that `sync_resolver_opts` and worker transpilers keep it): a bare specifier is resolved normally (auto-install disabled) and stays external only if it does not resolve or its real path has a `node_modules` component. A workspace package (`workspace:`), a `bun link`ed package and a package.json `imports` `#name` resolve through a symlink or a map to project source, so they enter the graph like a relative import and their files are hashed. tsconfig `paths` were already followed (#29590).
+- `--changed` keeps `Packages::External` and its own scan, so its behaviour is untouched (upstream #44162 is still open for it; switching it to the new mode would fix it).
+
+### 4.2 The scan, and `--changed`
+
+`ModuleGraphScan` (`src/runtime/cli/test/ModuleGraphScan.rs`, §2.1) was pulled out of `ChangedFilesFilter::filter` in phase 1. Since phase 3 the two users run it differently, so **each runs its own**: `--changed` with `Contents::Ignore` over every discovered test file (exactly upstream's scan), the cache with `Contents::Hash` over the files left after `--changed` and `--shard` plus the preload files. `Contents::Hash` hashes contents, follows local packages (§4.7) and fills per-source `Notes` (`untracked`: dynamic specifier / depends on more than source / unresolved import; `package`: the first external package imported). With both flags the files that survive `--changed` are parsed twice; that set is small by construction.
+
+Preloads are entry points of the cache's scan (the idea of upstream PR #49350, see §10), resolved by `find_files_of_preloads`. A preload that resolves into `node_modules` is not scanned: the lockfile stands for it.
 
 ### 4.3 Execution flags
 
 `parallel/runner.rs` has `execution_flags(ctx) -> Argv`, which `build_worker_argv` calls:
 - `execution_flags`: flags that change what a file does: `--isolate*`, `--timeout`, `--todo`, `--only`, `--concurrent`, `--randomize`/`--seed`, `--rerun-each`, `--retry`, `--max-concurrency`, `-t`, `--preload`, `--define`, `--loader`, `--tsconfig-override`, `--conditions`, `--drop`, `--main-fields`, `--extension-order`, `--feature`, `--preserve-symlinks`, `--smol`, `--no-addons`, `--no-ffi-cc`, `--disallow-code-generation-from-strings`, the CA store flag, `--no-macros`, jsx options, `--environment`, `--globals`, `--react-compiler`, the experimental fetch flags.
-- `build_worker_argv` adds the worker-only and presentation flags around them (`--test-worker`, `--config`, `--dots`, `--only-failures`, `--reporter=junit`, `--update-snapshots`, profilers, `--coverage`, the `--aot` flags). Those are either irrelevant to the result or make the run bypass the cache (§6). `--config` is an absolute path; the *contents* of the bunfig files join the key in phase 3.
+- `build_worker_argv` adds the worker-only and presentation flags around them (`--test-worker`, `--config`, `--dots`, `--only-failures`, `--reporter=junit`, `--update-snapshots`, profilers, `--coverage`, the `--aot` flags). Those are either irrelevant to the result or make the run bypass the cache (§6). `--config` is an absolute path; the *contents* of the bunfig files are in the key (§4.1).
 
-The key hashes `execution_flags(ctx)`. A flag added there later for workers is automatically part of the key, so the two lists cannot drift apart. `--preload` values are hashed as typed. `--tsconfig-override` is the one value that argument parsing makes absolute, so `global_key` hashes it relative to the project root.
+The key hashes `execution_flags(ctx)`. A flag added there later for workers is automatically part of the key, so the two lists cannot drift apart. `--preload` values are hashed as typed (and their contents through their dependency records). `--tsconfig-override` is the one value that argument parsing makes absolute, so `global_key` hashes it relative to the project root.
 
 ### 4.4 The dependency record is a separate component
 
 What a test file depends on is useful beyond the result cache, so it is kept apart from it:
 
-- **Dependency record** (per test file): the list of `(project-relative path, content hash)` for its static import closure, later extended with the files it read, stat'ed or listed at run time (phase 5) and a flag "spawned a non-Bun child ⇒ always run". In phase 1 this is `TestCache::FileDeps`, produced by `TestCache::file_deps(scan, top_level_dir, test_file)` from a `ModuleGraphScan`; it knows nothing about flags, Bun versions or results.
-- **Result key**: `H(global_key, test path, dependency record, …)`, computed by `TestCache::file_key(global_key, &FileDeps)`.
+- **Dependency record** (per test file): the list of `(project-relative path, content hash)` for its static import closure, later extended with the files it read, stat'ed or listed at run time (phase 5) and a flag "spawned a non-Bun child ⇒ always run". This is `TestCache::FileDeps`, produced by `TestCache::file_deps(scan, top_level_dir, test_file)` from a `ModuleGraphScan` (an `Err` says why the graph is not everything the file loads); it knows nothing about flags, Bun versions or results. It also carries the directories of its modules, from which `Inputs::config_files` derives the configuration files (§4.6), and the first external package it imports.
+- **Result key**: `H(global_key, dependency record, snapshot file)`, computed by `TestCache::file_key`.
 - **Result entry** (phase 2): counts and, later, per-test records, stored under the result key.
 
 When records are persisted (phase 5 needs that for the two-level lookup anyway), they are stored per test file independently of the result entries, e.g. `<root>/v1/deps/<H(relative test path)>`. The same record can then answer "which test files does this changed file affect" without a scan, which is what upstream wants for `--changed` (issue #49342) and `--since-last-run` (issue #48254): compare the recorded hashes with the tree and run the files whose record no longer matches. See §10.
@@ -196,7 +235,7 @@ end
 ```
 
 - The first line is the format. Another first line is a miss.
-- `key` must equal the key being looked up, `pass` / `skip` / `todo` / `expectations` / `filtered` (`Summary::skipped_because_label`) must each appear exactly once and be a `u32`, and the last line must be `end` followed by a newline. Anything else is a miss, and the file's next clean run overwrites the entry.
+- `key` must equal the key being looked up, `pass` / `skip` / `todo` / `expectations` / `filtered` (`Summary::skipped_because_label`) must each appear exactly once and be a `u32`, their sum must not exceed `u32::MAX / 2` (`MAX_COUNTS`), and the last line must be `end` followed by a newline. Anything else is a miss, and the file's next clean run overwrites the entry. `replay_hits` also stops replaying (miss) once the hits of the run add up to more than `MAX_COUNTS`, so no entry or set of entries on disk can overflow the `u32` sums of the summary; a file whose own counts exceed it is not stored.
 - `file` (project-relative, for debugging) and `elapsed_ns` (duration of the run that stored it; not shown yet) are not needed for a hit. Unknown names are ignored, so later phases can add lines (per-test records for JUnit, runtime inputs) without a new format.
 
 ### 5.3 Concurrency and atomicity
@@ -216,7 +255,7 @@ end
 
 | Feature | Behaviour |
 | --- | --- |
-| `--changed` | Runs first and narrows the file set. The cache then applies to what is left. They share one scan (§4.2). |
+| `--changed` | Runs first and narrows the file set. The cache then applies to what is left, with a scan of its own (§4.2). |
 | `--shard` | The shard is selected first and the cache applies within it. Keys do not depend on the shard, so entries are reused when the shard layout changes. |
 | `--parallel` | **Bypass until phase 4.** Then: `exec` looks up entries before it calls `run_as_coordinator`, which gets only the misses, so `make_schedule` and `k = min(parallel, misses)` need no change; if nothing misses no worker is spawned. Stores happen in `Coordinator::on_file_done` (§5.3). |
 | `--watch` | **Bypass until phase 4.** Then: each restart is a normal cached run. Files not loaded because of a hit are added to the watcher from the scan's `module_graph_files`, the same way `--changed` does it. |
@@ -224,7 +263,7 @@ end
 | `-u` / `--update-snapshots` | **Bypass** both lookup and store. Snapshot files change during the run, so the key computed earlier is stale. |
 | `-t` / `--test-name-pattern` | Part of the key (via `execution_flags`). A file in which no test ran (`pass+skip+todo == 0`: all filtered out by the label, or no test at all) is not stored, so "no tests matched" is never replayed. The `filtered out` count of a stored file is replayed. |
 | `--rerun-each N` | N > 1 **bypasses** lookup and store (decided): the flag is used to catch flakiness, like Go's `-count=1` idiom. |
-| `--retry N` | Part of the key. Phase 4: do not store a file in which some test passed only after a retry (flaky); needs a per-file "retried" counter. Today such a file is stored. |
+| `--retry N` | Part of the key. A file in which an attempt failed and was run again (`--retry` or `{ retry }`) is not stored: `Summary::retried`, incremented in `Execution` where the retry is decided. The counter is in the `FileDone` frame too, so phase 4 has it under `--parallel`. |
 | `--bail` | Not in the key. Cached files cannot fail, so they never count towards the bail. The file that bails and the files after it are not stored. |
 | `--only` | Part of the key. |
 | `--todo` | Part of the key. |
@@ -233,9 +272,9 @@ end
 | JUnit (`--reporter=junit`) | Phase 4: replay stored `TestCaseReport` records through `JunitReporter::record_test_case` (as `aggregate::replay_test_records` does) and add `<property name="bun.cached" value="true"/>` to the suite. Before phase 4, a run with junit (flag or `[test.reporter] junit`) **bypasses** the cache so the report is never incomplete. |
 | `--dots`, `--only-failures` | Nothing is printed for cached files. |
 | `--timings` / `--update-timings` | Cached files record no timing, and `--update-timings` merges, so their previous measured values stay. |
-| Snapshots | Until `.snap` files are in the key (phase 3), a file that called a snapshot-file matcher (`Snapshots::total` grew) is not stored. A file with an inline snapshot waiting to be written is not stored either: the write changes the test file, and with it the key (R6). |
+| Snapshots | `__snapshots__/<file>.snap` (`snapshot::snapshot_file_path_of`) is in the file's key, present or absent. A run in which a snapshot was written (`Snapshots::added` grew, or an inline snapshot is waiting to be written) is not stored: the key computed before the run is of files that have changed (R6); the next run is stored. `toMatchFileSnapshot()` reads a file of its own (`Snapshots::file_snapshots_read`), which is not in the key, so such a file is never stored. The snapshot counts of the summary are not replayed for cached files. |
 | `--aot` / run_compiled | **Bypass** in all phases for now; it is a different pipeline (`run_compiled::is_requested`). |
-| `--inspect*`, `--cpu-prof*`, `--heap-prof*` | **Bypass**; the user wants the code to run. |
+| `--inspect*`, `--cpu-prof*`, `--heap-prof*` | **Bypass**; the user wants the code to run. The inspector is asked of the VM (`vm.is_inspector_enabled()`): VM init takes the flag out of `ctx.runtime_options`, which is why phase 2's check never fired (found by the phase 3 test). |
 | Exit code | A cached file counts as passed. A run where every file is cached exits 0. |
 | `test.only` in a file, CI | Part of the source (key) and of `CI` in the env allowlist. |
 
@@ -265,13 +304,28 @@ Each phase compiles, passes `bun bd test test/cli/test/test-cache.test.ts` and `
 - Tests (`test/cli/test/test-cache.test.ts`): second run executes nothing (side-effect file), same totals, `(cached)` lines, exit 0; entry contents; edits to the test file, a direct and a transitive import, an unrelated file; a breaking edit fails; failing file never stored, then fixed, then cached; load failure; a copy of the project sharing the cache directory; `-t` and `--timeout` as part of the key; a pattern that matches nothing; seven kinds of corrupt entry; `--dots`; unwritable directory; preload hooks with and without `--isolate`; `--bail`; snapshot file; inline snapshot; `describe.shuffle`; each bypass flag except `--aot`, `--watch` and `--inspect` (prints the same as without `--cache`, cache untouched); `--randomize --seed`; `--no-cache` and cache off create nothing.
 - Not done: no eviction (`trim.txt`, mtime touch on a hit), no `README` in the directory, no clear command; the retried-test rule of `--retry`; the names of skipped/todo tests of cached files (§3). The scan cost (R3) was not measured on a large repository.
 
-### Phase 3: invalidation hardening
+### Phase 3: invalidation hardening — done
 
-- Global inputs: lockfile (`bun.lock`, `bun.lockb`, `package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`, found by walking up to the workspace root), bunfig files (`./bunfig.toml` or `--config`, plus the global `$XDG_CONFIG_HOME/.bunfig.toml` / `~/.bunfig.toml`), every `tsconfig.json`/`jsconfig.json` (plus its `extends` chain) and nearest `package.json` for each source in the graph (the resolver's dir info has them), the closure of preload files, loaded `.env*` files, and the env allowlist: `NODE_ENV`, `TZ`, `CI` (+ `ci_info` vars), `BUN_*` other than `BUN_TEST_CACHE_DIR` and the worker ids, `NODE_OPTIONS`, `LANG`/`LC_ALL`, and `[test] cacheEnv`.
-- Per-file: the `.snap` file contents, or "absent".
-- Uncacheable detection (§4.1): `WAS_UNRESOLVED` local records, and a new parser flag for non-literal `import()` / `require()`.
-- Workspace and linked packages: bare imports that resolve (after realpath) outside any `node_modules` are scanned as local sources (R1).
-- Tests: one each for lockfile, bunfig, tsconfig `paths`, preload change, `.snap` change, `.env` change, allowlisted env var change, a non-allowlisted env var (no miss), `import(variable)` (never cached), a workspace package source change, and a `-t` change.
+- Key layout `v2` (§4.1): lockfiles, bunfig files, `--tsconfig-override` chain, preload dependency records, `.env` files, tracked env vars (§4.5) globally; configuration files (§4.6) and the `.snap` file per test file. `TestCache::Inputs` reads each such file once per run.
+- Packages (§4.7): `Packages::ExternalInNodeModules` in the resolver, used by the cache's scan only; no lockfile + external package import ⇒ uncacheable.
+- Uncacheable detection (§4.1): `Ast::has_dynamic_specifier` (new) and `Ast::depends_on_more_than_source` surfaced as `BundledAst` flags, `WAS_UNRESOLVED` records; `ModuleGraphScan::notes`.
+- `[test] cacheEnv` (`TestOptions::cache_env`), `Loader::default_file_names` / `custom_file_names` in `bun_dotenv`, `bun_bunfig::arguments::get_home_config_path` made public.
+- Snapshots in the key; `Summary::retried`; `Entry::decode` bound; the `--inspect` bypass fixed (§6).
+- `BUN_DEBUG_TEST_CACHE` reasons: `cache skip`, `cache miss`, `cache nostore` (§3).
+- The scan is no longer shared with `--changed` (§4.2); `ChangedFilesFilter::filter` is back to upstream's signature.
+- Tests (`test/cli/test/test-cache.test.ts`), each "unchanged ⇒ hit, changed ⇒ the right files run": each of the five lockfile names, lockfile in a directory above, no lockfile; a workspace package through a `node_modules` symlink (from the root and from the package), package.json `imports`, tsconfig `paths`; bunfig (changed, appearing, `--config`); `tsconfig.json`, two levels of `extends`, `package.json`, `jsconfig.json` in the test's directory, above it, in the directory of an imported module, and in an unrelated directory (no miss); `--tsconfig-override` and its base; `--preload` and `[test] preload`, the file and what it imports; a preload with a computed import; five `.env*` names appearing and changing, `--env-file`; nine tracked variables, unset vs empty, an untracked variable, `BUN_TEST_CACHE_DIR` itself, `cacheEnv` names and globs; `.snap` edited / restored / removed, a run that writes a snapshot, `toMatchFileSnapshot()`; `import()` of a variable and of a template, `require()` and `require.resolve()` of a variable, `import.meta.glob()`, an unresolved import and a module that does not parse, both inside `try`; literal `import()` / `require()` / conditional still followed; `--retry` and `{ retry }`; oversized entries; bypass by `--heap-prof`, `--inspect`, `--inspect-brk`, `--aot`, `--watch`; the reasons printed and nothing printed without the variable.
+- Not done: a macro is covered by the same flag as `import.meta.glob()` but has no test of its own. Windows is untested (the symlink fixture uses a junction there).
+
+**Measured overhead (R3).** Debug build (`bun-debug`, 10 to 100 times slower than release; a release build of this branch was not made), generated project of 500 test files × 3 modules each + 1 shared module (2,001 sources in 25 directories, one `package.json` and `tsconfig.json`), on a 16-core machine with other jobs running (load average 2.5), wall time of `bun test`, median of 3:
+
+| Run | Wall time | Note |
+| --- | --- | --- |
+| `bun test` (no cache) | 8.04 s | runs 500 files |
+| `bun test --cache`, empty cache | 8.56 s | scan + hash + run + 500 stores: about +0.5 s (6 %) |
+| `bun test --cache`, everything cached | 0.70 s | scan + hash + 500 lookups, no file loaded; includes process start |
+| `bun test --changed=HEAD` with the shared module edited | 8.77 s | upstream's scan + run, for comparison: about +0.7 s |
+
+So the scan and the hashing of 2,001 sources cost roughly 0.5 s in a debug build, in the range of the `--changed` scan, and an all-hit run is 11 times faster than running. Not measured: a release build, a project with a large `node_modules` (every bare import is now resolved, not just marked external), and a project with real-sized sources (these are 40-line files).
 
 ### Phase 4: `--parallel`, `--shard`, `--watch`, reporters
 
@@ -279,7 +333,10 @@ Each phase compiles, passes `bun bd test test/cli/test/test-cache.test.ts` and `
 - `--shard` and `--changed` composition tests.
 - `--watch`: seed the watcher with the scan's files (`ModuleGraphScan::module_graph_files`, as `--changed` does), then edit a dependency and check the affected file runs and the rest hit.
 - Store encoded `TestCaseReport`s (`runner::encode_test_case`; under `--parallel` the coordinator already keeps them per file in `Coordinator::test_records` when junit is on) and replay them into JUnit as `aggregate::replay_test_records` does (lift the junit bypass). The default reporter keeps the one-line output. `--update-timings` keeps old values for cached files.
-- `--retry`: do not store files that needed retries.
+- `--retry`: carry the rule of the serial path (§6) to `Coordinator::on_file_done`; `retried` is already in the `FileDone` counters.
+- The other store rules of `after_file` read state that lives in the worker under `--parallel`: `Snapshots::added` / `file_snapshots_read` / the pending inline snapshots. `FileDone` has to carry them (or one "do not store" bit that the worker computes), next to `shuffled` and `retried`, which it already has.
+- `--watch`: `Cache::begin` drops its scan and its `Inputs` today. The watcher needs the modules of cached files (`module_graph_files`) and also the non-module inputs that phase 3 added to the key (`Inputs::files`: configuration files, lockfiles, `.env` files, bunfig, `.snap` files), or an edit to one of them will not restart the run.
+- `--shard` under `--aot` selects by reach (`select_shard_by_reach`), which resolves preloads itself; nothing to do while `--aot` bypasses.
 - Tests: `--parallel=2` second run has no worker output and correct totals. JUnit output for a cached file matches the uncached one (except timings and the `bun.cached` property). Shard plus cache. A `--watch` restart.
 
 ### Phase 5: runtime input tracking (Go `testlog`)
@@ -312,15 +369,16 @@ Still open:
 
 ## 9. Risks
 
-- **R1, workspace / `bun link` packages.** The scan uses `packages = External`, so a workspace package that is symlinked into `node_modules` is never hashed (`--changed` has the same blind spot). The lockfile hash does not see source edits there. Phase 3 resolves bare imports and treats realpaths outside `node_modules` as local.
-- **R2, non-literal dynamic imports** create no `ImportRecord`, so they are invisible to the scan. Phase 3 needs a parser flag. Phase 5's runtime module tracking catches what remains.
-- **R3, the scan costs time on every run.** It parses every test file and its graph, which is the `--changed` cost. It is acceptable because a hit saves far more. Measure on a large repo in phase 2.
+- **R1, workspace / `bun link` packages.** Solved for the cache in phase 3 (§4.7): bare imports are resolved and real paths outside `node_modules` are scanned as local source. `--changed` still uses `packages = External` and has the blind spot (upstream #44162). Residual: a package under a directory literally named `node_modules` that is project source is treated as installed, and is covered only by the lockfile.
+- **R2, non-literal dynamic imports** create no `ImportRecord`, so they are invisible to the scan. Phase 3 flags them in the parser and makes the file uncacheable (§4.1). Phase 5's runtime module tracking can make them cacheable and catches what the flag cannot see (`createRequire`, `import.meta.resolve`, …).
+- **R3, the scan costs time on every run.** It parses every test file and its graph, which is the `--changed` cost, and since phase 3 resolves every bare import instead of marking it external. Measured in §7 (phase 3). With `--changed --cache` the surviving files are scanned twice.
 - **R4, false hits are worse than misses.** Every doubtful case (unreadable input, parse failure, unknown flag) must make the file uncacheable, never cached.
 - **R5, cross-file leakage without `--isolate`.** A cached file is not re-run, so state it used to leak into later files disappears. Results can differ from an uncached run.
 - **R6, mutations at run time:** tests that write into the source tree (inline snapshots, generated fixtures) change their own key after the run. Do not store when `write_inline_snapshots` touched the file. Phase 5 handles the general case.
 - **R7, `--aot` / compiled runs** are excluded for now. Supporting them needs the compiled program's identity in the key.
 - **R9, `describe.shuffle` without `--seed`.** The seed drawn for it is not in the key. Solved in phase 2 without a parser flag: a file that shuffled under a drawn seed is not stored (`Summary::shuffled`).
-- **R10, phase 2 alone is easy to fool.** Until phase 3, a change to the lockfile, `node_modules`, bunfig, tsconfig, a preload's contents, the environment or a file read at run time does not invalidate an entry. The user docs say so; the feature stays opt-in and marked experimental.
+- **R10, what is still not an input after phase 3:** files read at run time, env vars outside the list and `cacheEnv`, `node_modules` contents that differ from the lockfile, modules loaded through APIs the parser flag does not see, the network, the clock, child processes. The user docs list them; the feature stays opt-in and marked experimental until phase 5.
+- **R11, configuration above the project.** `package.json` / `tsconfig.json` in directories above the project root are hashed (the resolver reads them), with paths like `../../package.json`. Two checkouts at different depths under such a file get different keys; that is correct but can surprise.
 - **R8, shared caches trust their contents.** With relative keys, an entry written by another checkout or machine is replayed as a pass. That is the point of sharing, but it means the cache directory must be as trusted as the test results themselves.
 
 ## 10. Upstream context
