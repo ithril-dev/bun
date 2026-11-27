@@ -659,6 +659,7 @@ impl Execution {
             // Handle retry logic: if test failed and we have retries remaining, retry it
             if test_failed && sequence.remaining_retry_count.get() > 0 {
                 sequence.remaining_retry_count.update(|count| count - 1);
+                buntest.reporter.update_summary(|summary| summary.retried += 1);
                 Execution::save_attempt_failure(buntest, sequence);
                 Execution::reset_sequence(buntest, sequence);
                 return;

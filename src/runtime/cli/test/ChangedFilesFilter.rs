@@ -53,7 +53,6 @@ pub(crate) fn filter<'a>(
     vm: &VirtualMachine,
     test_files: &'a mut [Interned],
     changed_since: &[u8],
-    contents: Contents,
 ) -> core::result::Result<Result<'a>, crate::Error> {
     let top_level_dir: &[u8] = bun_resolver::fs::FileSystem::get().top_level_dir();
 
@@ -107,7 +106,7 @@ pub(crate) fn filter<'a>(
 
     let entry_points: Vec<&[u8]> = test_files.iter().map(|p| p.as_bytes()).collect();
 
-    let scan = match ModuleGraphScan::run(ctx, vm, &entry_points, contents) {
+    let scan = match ModuleGraphScan::run(ctx, vm, &entry_points, Contents::Ignore) {
         Ok(scan) => scan,
         Err(ScanError::Init(name)) => {
             Output::err_generic(

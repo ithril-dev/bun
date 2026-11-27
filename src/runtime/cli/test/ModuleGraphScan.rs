@@ -4,7 +4,9 @@
 //! graph is copied out of it.
 //!
 //! `bun test --changed` walks it backward from the changed files, and
-//! `bun test --cache` walks it forward from each test file.
+//! `bun test --cache` walks it forward from each test file. For the cache
+//! the scan also enters the packages that are local sources (a workspace,
+//! `bun link`, package.json "imports") and notes what the graph cannot say.
 
 use bun_bundler::mal_prelude::*;
 
@@ -22,8 +24,30 @@ pub(crate) type ContentHash = [u8; SHA256::DIGEST];
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Contents {
     Ignore,
-    /// Hash the contents of every local file.
+    /// For the cache: hash the contents of every local file, enter the packages outside `node_modules`, and
+    /// fill `Notes`.
     Hash,
+}
+
+/// Why the graph does not have everything a file loads.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) enum Untracked {
+    /// `import()`, `require()` or `require.resolve()` of something that is not a string.
+    DynamicSpecifier,
+    /// A macro or `import.meta.glob()`: what the file becomes depends on more than its text.
+    DependsOnMoreThanSource,
+    /// The specifier of a local import that was not found.
+    Unresolved(Box<[u8]>),
+    /// The scan reported an error in the file: what it imports is not known.
+    HasErrors,
+}
+
+/// What the graph does not say about a file.
+#[derive(Clone, Default)]
+pub(crate) struct Notes {
+    pub(crate) untracked: Option<Untracked>,
+    /// The first package it imports that the scan did not enter: only the lockfile says what it is.
+    pub(crate) package: Option<Box<[u8]>>,
 }
 
 pub(crate) enum Error {
@@ -42,6 +66,8 @@ pub(crate) struct ModuleGraphScan {
     imports: Vec<Vec<u32>>,
     /// By source index, and empty with `Contents::Ignore`. `None`: not a local file, or it could not be read.
     content_hashes: Vec<Option<ContentHash>>,
+    /// By source index, and empty with `Contents::Ignore`.
+    notes: Vec<Notes>,
 }
 
 impl ModuleGraphScan {
@@ -66,7 +92,10 @@ impl ModuleGraphScan {
         scan_transpiler.options.target = bun_ast::Target::Bun;
         // Do not follow bare specifiers into node_modules; changes there are not
         // considered local edits.
-        scan_transpiler.options.packages = bun_bundler::options::PackagesOption::External;
+        scan_transpiler.options.packages = match contents {
+            Contents::Ignore => bun_bundler::options::PackagesOption::External,
+            Contents::Hash => bun_bundler::options::PackagesOption::ExternalInNodeModules,
+        };
         // The module graph scan is best-effort. A test file that imports
         // something unresolved should still be considered, not abort the scan.
         scan_transpiler.options.ignore_module_resolution_errors = true;
@@ -77,7 +106,10 @@ impl ModuleGraphScan {
         // `Transpiler::init` already projected resolver.opts, so sync only the
         // fields we changed above.
         scan_transpiler.resolver.opts.target = scan_transpiler.options.target;
-        scan_transpiler.resolver.opts.packages = bun_resolver::options::Packages::External;
+        scan_transpiler.resolver.opts.packages = match contents {
+            Contents::Ignore => bun_resolver::options::Packages::External,
+            Contents::Hash => bun_resolver::options::Packages::ExternalInNodeModules,
+        };
         scan_transpiler.resolver.opts.output_dir = Box::default();
         scan_transpiler.resolver.env_loader = core::ptr::NonNull::new(scan_transpiler.env);
 
@@ -101,10 +133,12 @@ impl ModuleGraphScan {
             path_to_index: StringHashMap::new(),
             imports: vec![Vec::new(); sources.len()],
             content_hashes: Vec::new(),
+            notes: Vec::new(),
         };
         scan.path_to_index.reserve(sources.len());
         if contents == Contents::Hash {
             scan.content_hashes.reserve(sources.len());
+            scan.notes = vec![Notes::default(); sources.len()];
         }
 
         for (idx, source) in sources.iter().enumerate() {
@@ -137,8 +171,39 @@ impl ModuleGraphScan {
             }
         }
 
+        if contents == Contents::Hash {
+            use bun_bundler::bundled_ast::Flags;
+            for (notes, flags) in scan.notes.iter_mut().zip(bundle.graph.ast.items_flags()) {
+                if flags.contains(Flags::HAS_DYNAMIC_SPECIFIER) {
+                    notes.untracked = Some(Untracked::DynamicSpecifier);
+                } else if flags.contains(Flags::DEPENDS_ON_MORE_THAN_SOURCE) {
+                    notes.untracked = Some(Untracked::DependsOnMoreThanSource);
+                }
+            }
+            let errors = (bundle.transpiler.log().msgs.iter())
+                .filter(|msg| msg.kind == bun_ast::Kind::Err)
+                .filter_map(|msg| msg.data.location.as_ref());
+            for location in errors {
+                if let Some(&index) = scan.path_to_index.get(&*location.file) {
+                    scan.notes[index as usize].untracked = Some(Untracked::HasErrors);
+                }
+            }
+        }
+
         for (idx, records) in import_records.iter().enumerate() {
             for record in records.as_slice() {
+                if let Some(notes) = scan.notes.get_mut(idx) {
+                    use bun_ast::ImportRecordFlags;
+                    let specifier: &[u8] = record.path.text;
+                    if record.flags.contains(ImportRecordFlags::WAS_UNRESOLVED) {
+                        (notes.untracked)
+                            .get_or_insert_with(|| Untracked::Unresolved(specifier.into()));
+                    } else if record.flags.contains(ImportRecordFlags::IS_EXTERNAL)
+                        && notes.package.is_none()
+                    {
+                        notes.package = Some(specifier.into());
+                    }
+                }
                 let dep = record.source_index;
                 if !dep.is_valid() || dep.is_runtime() {
                     continue;
@@ -181,6 +246,11 @@ impl ModuleGraphScan {
     /// `None`: not a local file, it could not be read, or the scan ran with `Contents::Ignore`.
     pub(crate) fn content_hash(&self, index: u32) -> Option<&ContentHash> {
         self.content_hashes.get(index as usize)?.as_ref()
+    }
+
+    /// `None`: the scan ran with `Contents::Ignore`.
+    pub(crate) fn notes(&self, index: u32) -> Option<&Notes> {
+        self.notes.get(index as usize)
     }
 
     /// By source index: the source indexes that import it.

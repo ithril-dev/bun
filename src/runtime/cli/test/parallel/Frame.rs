@@ -18,8 +18,8 @@ pub(crate) enum Kind {
     /// u64 elapsed_ns, u32 line, str name, u32 n × {str scope_name,
     /// u32 scope_line}, u32 has_failure [, str name, str message, str body, u32 uncaught]
     TestDone,
-    /// 10 × u32: file_idx, pass, fail, skip, todo, expectations, skipped_label,
-    /// files, shuffled, unhandled; u64 elapsed_ns; 3 × u32, 0 where nobody measures: the megabytes by which the worker grew at most, those of its largest child,
+    /// 11 × u32: file_idx, pass, fail, skip, todo, expectations, skipped_label,
+    /// files, shuffled, retried, unhandled; u64 elapsed_ns; 3 × u32, 0 where nobody measures: the megabytes by which the worker grew at most, those of its largest child,
     /// and the worker's peak RSS so far
     /// then str: `runner::first_loads`
     FileDone,
@@ -46,7 +46,7 @@ impl TryFrom<u8> for Kind {
 }
 
 /// In the order in which `FileDone` has them.
-pub(crate) fn counters(summary: &mut Summary) -> [&mut u32; 8] {
+pub(crate) fn counters(summary: &mut Summary) -> [&mut u32; 9] {
     let Summary {
         pass,
         fail,
@@ -56,6 +56,7 @@ pub(crate) fn counters(summary: &mut Summary) -> [&mut u32; 8] {
         skipped_because_label: skipped,
         files,
         shuffled,
+        retried,
     } = summary;
     [
         pass,
@@ -66,6 +67,7 @@ pub(crate) fn counters(summary: &mut Summary) -> [&mut u32; 8] {
         skipped,
         files,
         shuffled,
+        retried,
     ]
 }
 

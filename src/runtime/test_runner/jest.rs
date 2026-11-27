@@ -237,6 +237,8 @@ pub(crate) struct Summary {
     pub(crate) skipped_because_label: u32,
     /// Files reordered by `describe.shuffle`. The seed is printed if there are any.
     pub(crate) shuffled: u32,
+    /// Attempts that failed and were run again under `--retry` or `{ retry }`.
+    pub(crate) retried: u32,
 }
 
 impl Summary {

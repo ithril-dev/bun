@@ -100,8 +100,8 @@ pub(crate) struct Snapshots {
     pub(crate) added: usize,
     pub(crate) passed: usize,
     pub(crate) failed: usize,
-    /// Matchers that compared with a file on disk, which an inline snapshot does not.
-    pub(crate) read_from_disk: usize,
+    /// `toMatchFileSnapshot()` calls: each compared with a file of its own.
+    pub(crate) file_snapshots_read: usize,
 
     /// The file's text. Kept only for Bun's format, where new entries are appended to it.
     file_buf: Vec<u8>,
@@ -125,7 +125,7 @@ impl Snapshots {
             added: 0,
             passed: 0,
             failed: 0,
-            read_from_disk: 0,
+            file_snapshots_read: 0,
             file_buf: Vec::new(),
             values: StringArrayHashMap::new(),
             counts: StringHashMap::new(),
@@ -215,9 +215,14 @@ pub(crate) struct File {
 
 #[optimize(size)]
 fn snapshot_file_path(test_file: TestFile) -> Path {
-    let mut path = Path::from(test_file.path);
+    snapshot_file_path_of(test_file.path)
+}
+
+#[optimize(size)]
+pub(crate) fn snapshot_file_path_of(test_file_path: &[u8]) -> Path {
+    let mut path = Path::from(test_file_path);
     path.set_basename(b"__snapshots__");
-    path.push(bun_paths::basename(test_file.path));
+    path.push(bun_paths::basename(test_file_path));
     path.extend_from_slice(b".snap");
     path
 }
@@ -369,7 +374,6 @@ impl Snapshots {
         received: &[u8],
         hint: &[u8],
     ) -> Result<Outcome, Error> {
-        self.read_from_disk += 1;
         let format = self.format_of(expect)?;
         if format == Format::Bun {
             self.open_to_append()?;
@@ -616,7 +620,7 @@ impl Snapshots {
             return FileOutcome::IsSnapshotFile;
         }
 
-        self.read_from_disk += 1;
+        self.file_snapshots_read += 1;
         let saved = match bun_sys::File::read_from(bun_sys::Fd::cwd(), path) {
             Ok(saved) => Some(saved),
             Err(err) if err.get_errno() == bun_sys::Errno::ENOENT => None,

@@ -5,7 +5,7 @@ use bun_io::Write as _;
 use crate::cli::Command;
 use crate::cli::run_compiled;
 use crate::cli::test::changed_files_filter as ChangedFilesFilter;
-use crate::cli::test::module_graph_scan::{Contents as ScanContents, ModuleGraphScan};
+use crate::cli::test::module_graph_scan::ModuleGraphScan;
 use crate::cli::test::parallel::runner as ParallelRunner;
 use crate::cli::test::scanner::{self, Scanner};
 use crate::cli::test::test_cache as TestCache;
@@ -579,7 +579,10 @@ fn select_shard_by_reach(
 }
 
 // A preload is named as it was written: "./test/preload.ts", "dotenv/config". Whoever looks for what it imports needs its file.
-fn find_files_of_preloads(vm: &VirtualMachine, preloads: &[Box<[u8]>]) -> Vec<Box<[u8]>> {
+pub(crate) fn find_files_of_preloads(
+    vm: &VirtualMachine,
+    preloads: &[Box<[u8]>],
+) -> Vec<Box<[u8]>> {
     let mut unread_log = bun_ast::Log::init();
     // SAFETY: the resolver and `unread_log` outlive the guard.
     let _log_scope = unsafe {
@@ -3012,11 +3015,6 @@ impl TestCommand {
                     vm,
                     &mut all_test_files[..],
                     changed_since,
-                    if TestCache::is_enabled(ctx) {
-                        ScanContents::Hash
-                    } else {
-                        ScanContents::Ignore
-                    },
                 ) {
                     Ok(r) => r,
                     Err(err) => {
@@ -3168,7 +3166,7 @@ impl TestCommand {
             vm.run_with_api_lock(|| Self::run_event_loop_for_watch(vm));
         }
 
-        if let Some(cache) = TestCache::Cache::begin(&ctx, vm, changed_scan.as_ref(), test_files) {
+        if let Some(cache) = TestCache::Cache::begin(&ctx, vm, test_files) {
             let _ = reporter.cache.set(cache);
         }
 
