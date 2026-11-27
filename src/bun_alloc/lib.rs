@@ -3,7 +3,7 @@
 // a dependency cycle.
 #![allow(clippy::disallowed_types)]
 #![feature(arbitrary_self_types_pointers)]
-#![feature(allocator_api)]
+#![feature(allocator_ext)]
 // `#[thread_local]` (vs the `thread_local!` macro) compiles to a bare
 // `__thread` slot — single `mov reg, fs:[OFFSET]` access, no `LocalKey`
 // `__getit()` wrapper, no lazy-init flag check, no dtor-registration probe.
@@ -22,76 +22,11 @@ use std::collections::HashMap;
 pub use bun_mimalloc_sys::mimalloc;
 pub mod c_thunks;
 
-// ── Allocator vtable ───────────────────────────────────────────────────────
-#[repr(transparent)]
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub struct Alignment(pub u8); // log2 of byte alignment
-impl Alignment {
-    #[inline]
-    pub(crate) const fn from_byte_units(b: usize) -> Self {
-        Self(b.trailing_zeros() as u8)
-    }
-}
-
-pub struct AllocatorVTable {
-    pub free: unsafe fn(*mut core::ffi::c_void, &mut [u8], Alignment, usize),
-}
-impl AllocatorVTable {
-    /// Each call site keeps its own `static`: the vtable address is the `is_instance` tag.
-    pub const fn free_only(
-        free: unsafe fn(*mut core::ffi::c_void, &mut [u8], Alignment, usize),
-    ) -> Self {
-        Self { free }
-    }
-}
-
-/// Fat allocator handle (ptr + vtable). Distinct from the `Allocator` trait below.
-#[derive(Clone, Copy)]
-pub struct StdAllocator {
-    pub ptr: *mut core::ffi::c_void,
-    pub vtable: &'static AllocatorVTable,
-}
-
-// SAFETY: `ptr` is an opaque tag/context handle; the vtable is `&'static`.
-// Thread-safety of dispatch is the implementor's concern (mimalloc is
-// thread-safe).
-unsafe impl Send for StdAllocator {}
-// SAFETY: see the `Send` impl directly above.
-unsafe impl Sync for StdAllocator {}
-
-impl Default for StdAllocator {
-    /// The mimalloc-backed `c_allocator`.
-    #[inline]
-    fn default() -> Self {
-        basic::C_ALLOCATOR
-    }
-}
-
-impl StdAllocator {
-    #[inline]
-    pub(crate) fn raw_free(&self, buf: &mut [u8], alignment: Alignment, ra: usize) {
-        // SAFETY: vtable invariant — `free` callee respects the (ptr, buf, alignment, ra) contract.
-        unsafe { (self.vtable.free)(self.ptr, buf, alignment, ra) }
-    }
-    /// `raw_free` with `ret_addr = 0`, byte-aligned.
-    #[inline]
-    pub fn free(&self, bytes: &[u8]) {
-        if bytes.is_empty() {
-            return;
-        }
-        // SAFETY: `bytes` is reborrowed mutably only for the vtable signature; the
-        // callee treats it as opaque.
-        let buf =
-            unsafe { core::slice::from_raw_parts_mut(bytes.as_ptr().cast_mut(), bytes.len()) };
-        self.raw_free(buf, Alignment::from_byte_units(1), 0);
-    }
-}
-
 // PORTING.md §Allocators: AST crates thread an `Arena`; non-AST use Vec/Box
 // (global mimalloc). `Arena` is the real per-heap `MimallocArena` — unlike
 // `bumpalo::Bump`, it supports per-allocation free + realloc, so `ArenaVec`
 // no longer leaks on grow.
-pub use mimalloc_arena::{ChunkOfBlocks, MimallocArena};
+pub use mimalloc_arena::{BlockChunk, FreeInProgress, MimallocArena};
 pub type Arena = MimallocArena;
 mod baby_vec;
 pub use baby_vec::BabyVec;
@@ -150,17 +85,10 @@ macro_rules! arena_format {
 /// `bun.use_mimalloc` — false under ASAN, where the global allocator is `std::alloc::System`.
 pub const USE_MIMALLOC: bool = cfg!(not(bun_asan));
 
-// ── Allocator-vtable modules: per-module disposition (PORTING.md §Allocators) ──
+// ── Allocator modules: per-module disposition (PORTING.md §Allocators) ──
 //
 //   MimallocArena            → prefer `bun_alloc::Arena` (= bumpalo::Bump)
-//   heap_breakdown           → macOS malloc_zone_* per-tag heaps (debug builds)
 //   basic                    → `impl GlobalAlloc for Mimalloc` above is the canonical impl
-//
-//   LinuxMemFdAllocator, MimallocArena (the vtable impl)
-//   import bun_core/sys/runtime/collections and so live in
-//   `bun_runtime::allocators`; callers import from
-//   there directly.
-//
 pub mod stack_fallback;
 
 /// Raw alloc/free matching the `#[global_allocator]` (`mi_*` normally, libc under ASAN).
@@ -235,11 +163,6 @@ pub mod mimalloc_arena;
 
 pub mod ast_alloc;
 pub use ast_alloc::{AstAlloc, AstBox, AstVec, ast_box};
-mod hashbrown_bridge;
-/// Re-export so `bun_collections` can name the polyfill trait in
-/// `StringHashMap`'s `A` bound without taking its own direct dep on
-/// `allocator-api2`.
-pub use allocator_api2::alloc::Allocator as HashbrownAllocator;
 
 // ── tier-0 local primitives ───────────────────────────────────────────────
 // Real, self-contained helpers used by the BSS containers below. These are the
@@ -571,7 +494,6 @@ pub fn out_of_memory() -> ! {
 }
 
 // ── page_size ─────────────────────────────────────────────────────────────
-// Used by LinuxMemFdAllocator / standalone_graph.
 // Cached via OnceLock per PORTING.md §Concurrency (was lazy-init in std).
 
 static PAGE_SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -858,31 +780,6 @@ pub fn secure_zero(bytes: &mut [u8]) {
 pub fn free_sensitive(mut slice: Box<[u8]>) {
     secure_zero(&mut slice);
     drop(slice);
-}
-
-/// [`free_sensitive`] for the C-string
-/// case used by http SSLConfig. Zeros the allocation before freeing
-/// (defence-in-depth for keys/passphrases).
-///
-/// # Safety
-/// `p` must be null or a NUL-terminated allocation from `dupe_z` (i.e.
-/// `default_alloc::malloc`).
-pub unsafe fn free_sensitive_cstr(p: *const core::ffi::c_char) {
-    if p.is_null() {
-        return;
-    }
-    // SAFETY: p is a NUL-terminated `default_alloc::malloc`'d buffer per
-    // `dupe_z` contract. An interior NUL truncating `strlen` only shortens the
-    // zero pass — the free is still exact (`mi_free`/`libc::free` are
-    // size-agnostic). The caller gives the allocation up, so the `&mut [u8]` is exclusive.
-    unsafe {
-        let len = libc::strlen(p);
-        secure_zero(core::slice::from_raw_parts_mut(
-            p.cast::<u8>().cast_mut(),
-            len,
-        ));
-        crate::default_alloc::free(p.cast::<core::ffi::c_void>().cast_mut());
-    }
 }
 
 // ──────────────────────────────────────────────────────────────────────────
@@ -1244,25 +1141,7 @@ mod __bss_macro_smoke {
     crate::bss_map_inner! { _mi : u32, 4, true }
 }
 
-// ──────────────────────────────────────────────────────────────────────────
-// heap_breakdown — macOS `malloc_zone_*` per-tag heaps (debug-only)
-//
-// Full port lives in `heap_breakdown.rs`. It compiles on all targets: on
-// non-macOS the FFI surface is `unreachable!()` behind `ENABLED == false`.
-// ──────────────────────────────────────────────────────────────────────────
-
-#[path = "heap_breakdown.rs"]
 pub mod heap_breakdown;
-
-/// Comptime-literal form of `heap_breakdown::get_zone` — expands a per-name `OnceLock`.
-#[macro_export]
-macro_rules! get_zone {
-    ($name:literal) => {{
-        static ZONE: ::std::sync::OnceLock<&'static $crate::heap_breakdown::Zone> =
-            ::std::sync::OnceLock::new();
-        *ZONE.get_or_init(|| $crate::heap_breakdown::Zone::init($name))
-    }};
-}
 
 // ──────────────────────────────────────────────────────────────────────────
 // IndexMap / Result
@@ -1503,10 +1382,8 @@ impl<ValueType, const COUNT: usize> OverflowList<ValueType, COUNT> {
 #[repr(C)]
 pub struct BSSList<ValueType, const COUNT: usize /* = _COUNT * 2 */> {
     pub(crate) mutex: Mutex,
-    // LIFETIMES.tsv: dual semantics — points at sibling `tail` OR a heap alloc.
-    // Kept as a raw NonNull: self-referential when `head == &self.tail`, so a safe
-    // borrow cannot express it.
-    pub(crate) head: Option<NonNull<BSSListOverflowBlock<ValueType>>>,
+    // The newest heap block; `None` while overflow still goes into the inline `tail`.
+    pub(crate) head: Option<Box<BSSListOverflowBlock<ValueType>>>,
     pub(crate) used: u32,
     pub(crate) tail: BSSListOverflowBlock<ValueType>,
     // Only `[0..used]` is initialized.
@@ -1574,28 +1451,19 @@ impl<ValueType, const COUNT: usize> BSSList<ValueType, COUNT> {
     ///
     /// SAFETY: `slot` must point to writable, properly-aligned, **all-zeros**
     /// storage of `size_of::<Self>()` bytes that lives for `'static` — i.e. it
-    /// came from [`bss_heap_init`] / [`bss_lazy_bytes`]. `used`, `tail.used`,
+    /// came from [`bss_heap_init`] / [`bss_lazy_bytes`]. `used`, `head`, `tail.used`,
     /// and `tail.prev` (`None` is the null niche) are already bit-zero in that
-    /// storage, so the only required writes are `mutex` (`std::sync::Mutex` is
+    /// storage, so the only required write is `mutex` (`std::sync::Mutex` is
     /// not guaranteed all-zeros-init, unlike the previous `parking_lot::RawMutex`)
-    /// and the non-zero self-referential `head = &tail`. Both fields lead the
-    /// `#[repr(C)]` layout, so every startup write stays within page 0 of the
+    /// and it leads the `#[repr(C)]` layout, so that write stays within page 0 of the
     /// singleton mapping (see the layout note on [`BSSList`]). `backing_buf`
     /// and `tail.data` are intentionally left uninitialized; only `[0..used]`
     /// is read.
     pub unsafe fn init_at(slot: *mut Self) {
         // SAFETY: caller contract — `slot` is a valid, exclusive, aligned,
         // all-zeros `*mut Self`.
-        unsafe {
-            addr_of_mut!((*slot).mutex).write(Mutex::new());
-            // Self-referential `head = &tail`; raw NonNull.
-            let tail_ptr = addr_of_mut!((*slot).tail);
-            addr_of_mut!((*slot).head).write(Some(NonNull::new_unchecked(tail_ptr)));
-        }
+        unsafe { addr_of_mut!((*slot).mutex).write(Mutex::new()) };
     }
-
-    // Singleton teardown belongs to the `bss_list!` singleton wrapper;
-    // Drop only frees the heap-allocated head chain.
 
     /// Reserve an overflow slot and return its uninitialized storage. Mutex is
     /// held by the caller (`append_uninit`). Cold path — only hit after the
@@ -1605,15 +1473,10 @@ impl<ValueType, const COUNT: usize> BSSList<ValueType, COUNT> {
         &mut self,
     ) -> core::result::Result<*mut MaybeUninit<ValueType>, AllocError> {
         self.used += 1;
-        // SAFETY: head is always non-null after init_at() (points at self.tail or heap block).
-        let mut head_ptr = self.head.unwrap();
+        let mut head = self.head.as_deref_mut().unwrap_or(&mut self.tail);
         // Check capacity first, allocate the new block if
         // needed, then reserve exactly one slot. Safe under `self.mutex`.
-        // SAFETY: `head_ptr` is a valid exclusive ref (mutex held).
-        let head_full = unsafe {
-            (*head_ptr.as_ptr()).used.load(Ordering::Acquire) as usize >= BSS_LIST_CHUNK_SIZE
-        };
-        if head_full {
+        if head.used.load(Ordering::Acquire) as usize >= BSS_LIST_CHUNK_SIZE {
             let mut new_block: Box<core::mem::MaybeUninit<BSSListOverflowBlock<ValueType>>> =
                 Box::new_uninit();
             // SAFETY: `as_mut_ptr()` is a valid, exclusive, aligned `*mut`; zero() initializes
@@ -1621,23 +1484,11 @@ impl<ValueType, const COUNT: usize> BSSList<ValueType, COUNT> {
             unsafe { BSSListOverflowBlock::zero(new_block.as_mut_ptr()) };
             // SAFETY: all non-`MaybeUninit` fields are now initialized.
             let mut new_block = unsafe { new_block.assume_init() };
-            // Preserve the chain (`new_block.prev` = old head). The inline `self.tail`
-            // is not Boxed, so represent it as `prev = None`; heap heads were
-            // `Box::into_raw`'d by an earlier call here and are reclaimed as `Box`.
-            let tail_ptr: *const BSSListOverflowBlock<ValueType> = core::ptr::addr_of!(self.tail);
-            new_block.prev = if core::ptr::eq(head_ptr.as_ptr().cast_const(), tail_ptr) {
-                None
-            } else {
-                // SAFETY: the previous head was `Box::into_raw`'d by an earlier
-                // `append_overflow_uninit` and is exclusively owned via `self.head`.
-                Some(unsafe { Box::from_raw(head_ptr.as_ptr()) })
-            };
-            head_ptr = Box::into_non_null(new_block);
-            self.head = Some(head_ptr);
+            // The full block stays allocated: its slots are still in use.
+            new_block.prev = self.head.take();
+            head = self.head.insert(new_block);
         }
-        // SAFETY: `head_ptr` is the (possibly freshly-allocated) head block with
-        // free capacity; no other alias exists (mutex held).
-        unsafe { (*head_ptr.as_ptr()).append_uninit() }
+        head.append_uninit()
     }
 
     /// Reserve a slot and return its uninitialized storage. Caller MUST
@@ -1682,25 +1533,6 @@ impl<ValueType, const COUNT: usize> BSSList<ValueType, COUNT> {
     }
 }
 
-impl<ValueType, const COUNT: usize> Drop for BSSList<ValueType, COUNT> {
-    fn drop(&mut self) {
-        // Free the heap-allocated head chain.
-        // The inline `self.tail` is not Boxed and must not be Box-dropped; the
-        // `prev: Option<Box<..>>` chain stops at `None` before reaching it
-        // (see `append_overflow_uninit`). Singleton teardown belongs to the
-        // `bss_list!` singleton wrapper, not here.
-        if let Some(head) = self.head.take() {
-            let tail_ptr: *const BSSListOverflowBlock<ValueType> = core::ptr::addr_of!(self.tail);
-            if !core::ptr::eq(head.as_ptr().cast_const(), tail_ptr) {
-                // SAFETY: `head` was `Box::into_raw`'d by `append_overflow_uninit` and is
-                // exclusively owned by this struct. Dropping the Box recursively
-                // drops `prev`, freeing the whole heap chain.
-                drop(unsafe { Box::from_raw(head.as_ptr()) });
-            }
-        }
-    }
-}
-
 // ──────────────────────────────────────────────────────────────────────────
 // BSSStringList<_COUNT, _ITEM_LENGTH>
 // ──────────────────────────────────────────────────────────────────────────
@@ -1737,6 +1569,8 @@ struct EmptyType {
     len: usize,
 }
 
+struct LowerCase<'a>(&'a [u8]);
+
 /// Byte sources accepted by the `append*` methods.
 pub trait BSSAppendable {
     /// Total byte length (excluding sentinel).
@@ -1750,6 +1584,14 @@ impl BSSAppendable for EmptyType {
         self.len
     }
     fn copy_into(&self, _dst: &mut [u8]) {}
+}
+impl BSSAppendable for LowerCase<'_> {
+    fn total_len(&self) -> usize {
+        self.0.len()
+    }
+    fn copy_into(&self, dst: &mut [u8]) {
+        copy_lowercase(self.0, dst);
+    }
 }
 impl BSSAppendable for &[u8] {
     fn total_len(&self) -> usize {
@@ -1805,7 +1647,7 @@ impl<const COUNT: usize, const ITEM_LENGTH: usize> BSSStringList<COUNT, ITEM_LEN
 
     // Singleton is process-lifetime; never freed.
 
-    pub fn exists(&self, value: &[u8]) -> bool {
+    fn exists(&self, value: &[u8]) -> bool {
         // Pointer-range check against the backing storage. Done with addresses
         // rather than forming a `&[u8]` over `MaybeUninit<u8>` storage (which
         // would assert byte-validity of the unwritten tail).
@@ -1936,48 +1778,13 @@ impl<const COUNT: usize, const ITEM_LENGTH: usize> BSSStringList<COUNT, ITEM_LEN
 
     /// Append `value` lowercased ASCII-wise.
     ///
-    /// The previous port routed the lowercase scratch through a
-    /// `thread_local! { RefCell<Box<[u8; 4096]>> }`, which (a) heap-allocs 4 KiB
-    /// on first use per thread and (b) pays a `RefCell` flag check per call.
-    /// Filenames are overwhelmingly <256 bytes, so a stack scratch suffices for
-    /// the hot path; longer inputs (rare — full paths) fall through to a
-    /// one-shot heap temp. No TLS, no Box-on-first-use, no `RefCell`.
-    ///
     /// SAFETY: see [`append`].
     pub unsafe fn append_lower_case<'a>(
         this: *mut Self,
         value: &[u8],
     ) -> core::result::Result<&'a [u8], AllocError> {
-        // SAFETY: see `append`.
-        let _guard = unsafe { (*this).mutex.lock() };
-
-        // `do_append` only reads `slice` via `BSSAppendable::copy_into` (copies
-        // into `self.backing_buf` / a fresh heap alloc) and returns raw parts
-        // pointing at that owned storage, not at `slice` — so the scratch
-        // buffer's borrow does not escape.
-        let (ptr, len) = if value.len() <= 256 {
-            let mut scratch = [0u8; 256];
-            // SAFETY: inner mutex held ⇒ this thread has exclusive access.
-            unsafe {
-                (*this).do_append(&crate::copy_lowercase(value, &mut scratch[..value.len()]))?
-            }
-        } else {
-            // Slow path: input >256 bytes (rare). Use a one-shot heap temp via
-            // mimalloc directly (PORTING.md forbids `Vec` in hot allocators).
-            let p = mimalloc::mi_malloc(value.len()).cast::<u8>();
-            if p.is_null() {
-                return Err(AllocError);
-            }
-            // SAFETY: `p` is a fresh allocation of `value.len()` bytes; sole owner.
-            let tmp = unsafe { core::slice::from_raw_parts_mut(p, value.len()) };
-            // SAFETY: inner mutex held ⇒ this thread has exclusive access.
-            let r = unsafe { (*this).do_append(&crate::copy_lowercase(value, tmp)) };
-            // SAFETY: `p` was allocated by `mi_malloc` above.
-            unsafe { mimalloc::mi_free(p.cast()) };
-            r?
-        };
-        // SAFETY: see `append`.
-        Ok(unsafe { core::slice::from_raw_parts(ptr, len) })
+        // SAFETY: forwarded — see `append`.
+        unsafe { Self::append(this, &LowerCase(value)) }
     }
 
     /// Returns `(ptr, len)` of the freshly-appended payload (excluding the trailing NUL),
@@ -2249,32 +2056,6 @@ impl<ValueType, const COUNT: usize, const REMOVE_TRAILING_SLASHES: bool>
     }
 }
 
-// ──────────────────────────────────────────────────────────────────────────
-// Allocator-trait surface — OBSOLETE per PORTING.md §Allocators
-// ──────────────────────────────────────────────────────────────────────────
-//
-// The legacy allocator interface threaded an allocator
-// param through every fn. Rust has a global allocator
-// (`#[global_allocator] = Mimalloc` above), so per PORTING.md:
-//
-//   - Non-AST crates: DELETE the `allocator` param. `Box`/`Vec`/`String` use
-//     global mimalloc.
-//   - AST crates: thread `&'bump bumpalo::Bump` (= `Arena`) directly.
-//
-// The trait below is kept ONLY as an empty marker so downstream code that
-// still says `&dyn bun_alloc::Allocator` continues to parse. Do not implement
-// it; do not add methods. Callers should be rewritten to drop the param
-// entirely.
-
-/// Legacy allocator marker trait. See module note.
-pub trait Allocator: 'static {}
-
-/// Legacy default-allocator ZST. With `#[global_allocator]` set,
-/// this is just a unit marker.
-#[derive(Clone, Copy, Default)]
-pub struct DefaultAlloc;
-impl Allocator for DefaultAlloc {}
-
 // `GenericAllocator` / `Borrowed<A>` / `Nullable<A>` are dropped — they modelled
 // an allocator-borrowing discipline (avoid double-free), which Rust's
 // ownership already enforces.
@@ -2286,3 +2067,33 @@ impl Allocator for DefaultAlloc {}
 // The real impl is `impl GlobalAlloc for Mimalloc` above.
 #[path = "basic.rs"]
 pub mod basic;
+
+/// Call before all of `room` is written. Memory that is new to the process takes a page fault for every page at the
+/// first write, and one call that maps them all costs a third of that.
+#[inline]
+pub fn prefault<T>(room: &mut [core::mem::MaybeUninit<T>]) {
+    #[cfg(target_os = "linux")]
+    if size_of_val(room) >= 32 << 10 && !cfg!(miri) {
+        populate(room.as_mut_ptr().cast(), size_of_val(room));
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = room;
+}
+
+#[cfg(target_os = "linux")]
+#[inline(never)]
+fn populate(start: *mut u8, size: usize) {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    /// Linux has the advice since 5.14.
+    static IS_REFUSED: AtomicBool = AtomicBool::new(false);
+    if IS_REFUSED.load(Ordering::Relaxed) {
+        return;
+    }
+    let before = start.align_offset(page_size());
+    let pages = size.saturating_sub(before) / page_size() * page_size();
+    let first = start.wrapping_add(before).cast();
+    // SAFETY: the pages are inside the `size` bytes at `start`, and the call changes nothing that they hold.
+    if unsafe { libc::madvise(first, pages, libc::MADV_POPULATE_WRITE) } != 0 {
+        IS_REFUSED.store(true, Ordering::Relaxed);
+    }
+}

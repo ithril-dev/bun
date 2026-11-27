@@ -30,8 +30,9 @@ use bun_alloc::ArenaVecExt as _;
 use bun_ast::expr::Data;
 use bun_ast::{self as ast, E, Expr, Loc, Log, Source, StoreRef};
 use bun_collections::HashMap;
+use bun_core::vec::BorrowedBuf;
 use bun_core::{StackCheck, strings};
-use bun_simdutf_sys::simdutf;
+use bun_simdutf_sys::simdutf::{self, WithUtf8Len};
 
 use crate::xml_index::StructuralIndex;
 use crate::xml_index::byte_class::{CLASS_ALWAYS, CLASS_GT, CLASS_LT, CLASS_TAG, XML_BYTE_CLASS};
@@ -110,15 +111,14 @@ impl XML {
         options: Options,
     ) -> crate::Result<Expr> {
         source.check_parseable_len(log, "XML document")?;
-        let mut tape = Tape::new_in(bump, core::mem::size_of_val(contents));
-        // SAFETY: see `Tape::object_from`.
-        unsafe { tape.tape.as_mut() }.encoding = if U::WIDE {
+        let encoding = if U::WIDE {
             E::StrEncoding::Utf16
         } else if options.encoding == InputEncoding::Latin1 {
             E::StrEncoding::Latin1
         } else {
             E::StrEncoding::Utf8
         };
+        let tape = Tape::new_in(bump, core::mem::size_of_val(contents), encoding);
         let result = if options.compact {
             Parser::new(source, contents, log, bump, options, CompactSink::new(tape))
                 .parse_document()
@@ -1281,16 +1281,13 @@ impl<'a, 'log, U: Unit> Scanner<'a, 'log, U> {
                 }
             })
             .collect();
-        let len = simdutf::length::utf8::from::utf16::le(&units);
-        let slot = self.bump.alloc_uninit_slice::<u8>(len);
-        // SAFETY: simdutf only writes into `utf8`; only the `result.count` bytes it wrote are read.
-        let utf8: &'a mut [u8] =
-            unsafe { core::slice::from_raw_parts_mut(slot.as_mut_ptr().cast::<u8>(), len) };
-        let result = simdutf::convert::utf16::to::utf8::with_errors::le(&units, utf8);
+        let input = WithUtf8Len::utf16(&units);
+        let mut utf8 = BorrowedBuf::from(self.bump.alloc_uninit_slice::<u8>(input.utf8_len()));
+        let result = simdutf::convert::utf16::to::utf8::with_errors::le(input, utf8.unfilled());
         if !result.is_successful() {
             return Err(self.err(result.count * 2, "Invalid UTF-16"));
         }
-        self.src = U::from_bytes(&utf8[..result.count]);
+        self.src = U::from_bytes(utf8.into_filled());
         self.pos = 0;
         self.transcoded = true;
         Ok(())
@@ -2499,9 +2496,10 @@ struct Tape<'a> {
 }
 
 impl<'a> Tape<'a> {
-    fn new_in(bump: &'a Bump, source_len: usize) -> Self {
+    fn new_in(bump: &'a Bump, source_len: usize, encoding: E::StrEncoding) -> Self {
         let alloc = E::TapeAlloc::Arena(core::ptr::NonNull::from(bump));
         let tape = bump.alloc(E::JsonTape::empty_in(alloc));
+        tape.encoding = encoding;
         // A first guess so typical documents do not regrow the tape (each
         // growth step copies it); bounded so a huge text-heavy input does
         // not reserve memory it will never use.

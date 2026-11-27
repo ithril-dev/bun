@@ -2,7 +2,10 @@
 //! collection. This type implies there is always a valid value held.
 //! For a strong that may be empty (to reuse allocation), use `Optional`.
 
+use core::cell::Cell;
 use core::ptr::NonNull;
+
+use bun_ptr::CellExt as _;
 
 use crate::{JSGlobalObject, JSValue};
 
@@ -111,14 +114,6 @@ impl Optional {
         Some(result)
     }
 
-    /// Explicit teardown. Idempotent; equivalent to dropping in place and
-    /// leaving `self` empty so `Drop` is a no-op.
-    pub fn deinit(&mut self) {
-        let Some(r) = self.handle.take() else { return };
-        // SAFETY: `r` came from `Impl::init` and is consumed exactly once here.
-        unsafe { Impl::destroy(r) };
-    }
-
     pub fn set(&mut self, global: &JSGlobalObject, value: JSValue) {
         let Some(r) = self.handle else {
             if value.is_empty() {
@@ -140,6 +135,34 @@ impl Drop for Optional {
     }
 }
 
+/// An optional `Strong` that is set and cleared through `&self`.
+#[derive(Default)]
+pub struct StrongCell(Cell<Option<Strong>>);
+
+impl From<Option<Strong>> for StrongCell {
+    fn from(value: Option<Strong>) -> StrongCell {
+        StrongCell(Cell::new(value))
+    }
+}
+
+impl StrongCell {
+    pub fn get(&self) -> Option<JSValue> {
+        self.0.with_taken(|value| value.as_ref().map(Strong::get))
+    }
+
+    pub fn is_some(&self) -> bool {
+        self.0.with_taken(|value| value.is_some())
+    }
+
+    pub fn set(&self, value: Strong) {
+        self.0.set(Some(value));
+    }
+
+    pub fn clear(&self) {
+        self.0.set(None);
+    }
+}
+
 bun_opaque::opaque_ffi! {
     /// Opaque FFI handle to a `Bun::StrongRef` (one occupied slot in a
     /// `Bun::StrongRootBlock`); see StrongRef.cpp.
@@ -152,8 +175,8 @@ impl Impl {
     const SLOT_MASK: usize = (1usize << 48) - 1;
 
     #[inline(always)]
-    fn slot_ptr(this: NonNull<Impl>) -> *mut crate::DecodedJSValue {
-        (this.as_ptr() as usize & Self::SLOT_MASK) as *mut crate::DecodedJSValue
+    fn slot_ptr(this: NonNull<Impl>) -> *mut JSValue {
+        (this.as_ptr() as usize & Self::SLOT_MASK) as *mut JSValue
     }
 
     pub(crate) fn init(global: &JSGlobalObject, value: JSValue) -> NonNull<Impl> {
@@ -162,11 +185,10 @@ impl Impl {
     }
 
     #[inline(always)]
-    pub fn get(this: NonNull<Impl>) -> JSValue {
+    fn get(this: NonNull<Impl>) -> JSValue {
         // SAFETY: StrongRef.cpp guarantees the low 48 bits address a live
-        // `JSC::JSValue`-sized slot for the lifetime of the handle;
-        // `DecodedJSValue` is its `#[repr(C)]` ABI mirror.
-        unsafe { (*Self::slot_ptr(this)).encode() }
+        // `WriteBarrier<Unknown>`, which is an `EncodedJSValue`, for the lifetime of the handle.
+        unsafe { *Self::slot_ptr(this) }
     }
 
     pub fn set(this: NonNull<Impl>, global: &JSGlobalObject, value: JSValue) {
@@ -178,7 +200,7 @@ impl Impl {
     pub(crate) fn clear(this: NonNull<Impl>) {
         // SAFETY: same slot-pointer invariant as `get`; clearing holds no
         // barrier (WriteBarrier<Unknown>::clear() just stores encoded 0).
-        unsafe { Self::slot_ptr(this).cast::<i64>().write(0) };
+        unsafe { Self::slot_ptr(this).write(JSValue::ZERO) };
     }
 
     /// SAFETY: `this` must be a valid handle from `init`; consumed here (do not reuse).
@@ -200,9 +222,7 @@ impl Impl {
         // slot release is the whole of teardown. The Rust VM TLS outlives ~VM.
         match crate::virtual_machine::VirtualMachine::get_or_null() {
             Some(vm) => {
-                // SAFETY: `get_or_null` returns the thread-local pointer set by
-                // `init()`; the allocation outlives the thread.
-                if unsafe { (*vm).is_shutting_down() } {
+                if vm.is_shutting_down() {
                     return;
                 }
             }
