@@ -189,7 +189,11 @@ describe.concurrent("bun test --cache and a file that a test reads", () => {
     ["Bun.Glob.scanSync", `Array.from(new Bun.Glob("**/*.txt").scanSync({ cwd: join(dir, "data") }));`, "add nested"],
     ["Bun.Glob.scan", `await Array.fromAsync(new Bun.Glob("*.txt").scan({ cwd: join(dir, "data") }));`, "add"],
     ["fs.globSync", `fs.globSync("*.txt", { cwd: join(dir, "data") });`, "add"],
-    ["fs.promises.glob", `await Array.fromAsync(fs.promises.glob("**/*.txt", { cwd: join(dir, "data") }));`, "add nested"],
+    [
+      "fs.promises.glob",
+      `await Array.fromAsync(fs.promises.glob("**/*.txt", { cwd: join(dir, "data") }));`,
+      "add nested",
+    ],
     ["Bun.mmap", `Bun.mmap(join(dir, "data/input.txt"), { shared: false });`, "edit"],
     [
       "require() of a file that is not in the module graph",
@@ -212,57 +216,60 @@ describe.concurrent("bun test --cache and a file that a test reads", () => {
   ];
 
   // A row that is shorter than the parameters would get the `done` callback for the last of them.
-  test.each(families.map(([name, body, change, imports = ""]) => [name, body, change, imports] as const))("%s", async (name, body, change, imports) => {
-    using dir = tempDir("test-cache-inputs-family", {
-      ...project,
-      "data/input.txt": "one",
-      "data/input.json": `{ "value": 1 }`,
-      "data/nested/kept.txt": "kept",
-      "other/unrelated.txt": "unrelated",
-      "t.test.ts": testFile("t", body, imports),
-    });
-    const cwd = String(dir);
-    const database = join(cwd, "data/input.sqlite");
-    {
-      using db = new Database(database);
-      db.run("create table rows (value text)");
-    }
-    expect(outcome(await run(cwd))).toEqual(stored(["t"]));
-    expect(outcome(await run(cwd))).toEqual(hit("t.test.ts"));
+  test.each(families.map(([name, body, change, imports = ""]) => [name, body, change, imports] as const))(
+    "%s",
+    async (name, body, change, imports) => {
+      using dir = tempDir("test-cache-inputs-family", {
+        ...project,
+        "data/input.txt": "one",
+        "data/input.json": `{ "value": 1 }`,
+        "data/nested/kept.txt": "kept",
+        "other/unrelated.txt": "unrelated",
+        "t.test.ts": testFile("t", body, imports),
+      });
+      const cwd = String(dir);
+      const database = join(cwd, "data/input.sqlite");
+      {
+        using db = new Database(database);
+        db.run("create table rows (value text)");
+      }
+      expect(outcome(await run(cwd))).toEqual(stored(["t"]));
+      expect(outcome(await run(cwd))).toEqual(hit("t.test.ts"));
 
-    // What it did not read is not its input: a file that changes, one that appears and a directory that does.
-    writeFileSync(join(cwd, "other/unrelated.txt"), "unrelated, edited");
-    writeFileSync(join(cwd, "other/new.txt"), "new");
-    mkdirSync(join(cwd, "elsewhere"));
-    expect(outcome(await run(cwd))).toEqual(hit("t.test.ts"));
+      // What it did not read is not its input: a file that changes, one that appears and a directory that does.
+      writeFileSync(join(cwd, "other/unrelated.txt"), "unrelated, edited");
+      writeFileSync(join(cwd, "other/new.txt"), "new");
+      mkdirSync(join(cwd, "elsewhere"));
+      expect(outcome(await run(cwd))).toEqual(hit("t.test.ts"));
 
-    let input = "data/input.txt";
-    if (name.includes("sqlite")) {
-      input = "data/input.sqlite";
-      using db = new Database(database);
-      db.run("insert into rows values ('a')");
-    } else if (name.startsWith("require()")) {
-      input = "data/input.json";
-      writeFileSync(join(cwd, input), `{ "value": 22 }`);
-    } else if (change === "edit") {
-      writeFileSync(join(cwd, input), "three!");
-    } else if (change === "remove") {
-      rmSync(join(cwd, input));
-      // The test throws without it: what matters is that it ran.
-    } else if (change === "add") {
-      input = "data";
-      writeFileSync(join(cwd, "data/added.txt"), "added");
-    } else {
-      input = "data/nested";
-      writeFileSync(join(cwd, "data/nested/added.txt"), "added");
-    }
-    const after = await run(cwd);
-    expect({ ran: after.ran, cached: after.cached, misses: after.misses }).toEqual({
-      ran: ["t"],
-      cached: [],
-      misses: { "t.test.ts": `${input} changed` },
-    });
-  });
+      let input = "data/input.txt";
+      if (name.includes("sqlite")) {
+        input = "data/input.sqlite";
+        using db = new Database(database);
+        db.run("insert into rows values ('a')");
+      } else if (name.startsWith("require()")) {
+        input = "data/input.json";
+        writeFileSync(join(cwd, input), `{ "value": 22 }`);
+      } else if (change === "edit") {
+        writeFileSync(join(cwd, input), "three!");
+      } else if (change === "remove") {
+        rmSync(join(cwd, input));
+        // The test throws without it: what matters is that it ran.
+      } else if (change === "add") {
+        input = "data";
+        writeFileSync(join(cwd, "data/added.txt"), "added");
+      } else {
+        input = "data/nested";
+        writeFileSync(join(cwd, "data/nested/added.txt"), "added");
+      }
+      const after = await run(cwd);
+      expect({ ran: after.ran, cached: after.cached, misses: after.misses }).toEqual({
+        ran: ["t"],
+        cached: [],
+        misses: { "t.test.ts": `${input} changed` },
+      });
+    },
+  );
 
   test("a file that is not there is an input: making it runs the test again", async () => {
     using dir = tempDir("test-cache-inputs-absent", {
@@ -592,26 +599,28 @@ describe.concurrent("bun test --cache and what it cannot follow", () => {
     ],
     ["the shell", "await Bun.$`echo shell`.quiet();", "it ran a shell command"],
     ["Bun.build", `await Bun.build({ entrypoints: [join(dir, "entry.ts")] });`, "it called Bun.build()"],
-  ])("a test that uses %s is not stored", async (_, body, why, imports = "") => {
-    if (typeof imports !== "string") imports = "";
-    using dir = tempDir("test-cache-inputs-untracked", {
-      ...project,
-      "entry.ts": "export default 1;",
-      "t.test.ts": testFile("t", body, imports),
-      "plain.test.ts": testFile("plain", "expect(1).toBe(1);"),
-    });
-    const cwd = String(dir);
-    const expected = { ...stored(["plain", "t"]), unstored: { "t.test.ts": why } };
-    expect(outcome(await run(cwd, ["--isolate"]))).toEqual(expected);
-    expect(outcome(await run(cwd, ["--isolate"]))).toEqual({
-      ...expected,
-      ran: ["t"],
-      cached: ["plain.test.ts"],
-    });
-    // A worker says the same to its coordinator.
-    rmSync(join(cwd, ".test-cache"), { recursive: true });
-    expect(outcome(await run(cwd, ["--parallel=2"]))).toEqual(expected);
-  });
+  ] as [name: string, body: string, why: string, imports?: string][])(
+    "a test that uses %s is not stored",
+    async (_, body, why, imports = "") => {
+      using dir = tempDir("test-cache-inputs-untracked", {
+        ...project,
+        "entry.ts": "export default 1;",
+        "t.test.ts": testFile("t", body, imports),
+        "plain.test.ts": testFile("plain", "expect(1).toBe(1);"),
+      });
+      const cwd = String(dir);
+      const expected = { ...stored(["plain", "t"]), unstored: { "t.test.ts": why } };
+      expect(outcome(await run(cwd, ["--isolate"]))).toEqual(expected);
+      expect(outcome(await run(cwd, ["--isolate"]))).toEqual({
+        ...expected,
+        ran: ["t"],
+        cached: ["plain.test.ts"],
+      });
+      // A worker says the same to its coordinator.
+      rmSync(join(cwd, ".test-cache"), { recursive: true });
+      expect(outcome(await run(cwd, ["--parallel=2"]))).toEqual(expected);
+    },
+  );
 
   test("a test that talks to a local server is stored: the network is not followed", async () => {
     using dir = tempDir("test-cache-inputs-network", {

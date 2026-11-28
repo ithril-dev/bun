@@ -377,7 +377,12 @@ function resultKey(list: string): string {
   field(Buffer.from(/^key ([0-9a-f]{64})$/m.exec(list)![1], "hex"));
   for (const [, kind, state, name] of list.matchAll(/^input (\S+) (\S+) (\S+)$/gm)) {
     field(Buffer.from(kind));
-    field(Buffer.from(name === "%" ? "" : name.replace(/%([0-9A-F]{2})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16))), "latin1"));
+    field(
+      Buffer.from(
+        name === "%" ? "" : name.replace(/%([0-9A-F]{2})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16))),
+        "latin1",
+      ),
+    );
     field(Buffer.from(state));
   }
   count(2n ** 64n - 2n);
@@ -468,7 +473,9 @@ describe.concurrent("bun test --cache replay", () => {
     expect(withoutTimes(Object.values(stored)[0])).toBe(
       [
         "bun-test-cache-entry 3",
-        `key ${resultPath(join(cwd, ".test-cache"), `v3/${key.slice(0, 2)}/${key}`).split("/").at(-1)}`,
+        `key ${resultPath(join(cwd, ".test-cache"), `v3/${key.slice(0, 2)}/${key}`)
+          .split("/")
+          .at(-1)}`,
         "file sub/counts.test.ts",
         "pass 2",
         "skip 1",
