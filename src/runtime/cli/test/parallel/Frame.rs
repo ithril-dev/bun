@@ -23,6 +23,7 @@ pub(crate) enum Kind {
     /// and the worker's peak RSS so far
     /// then str: `runner::first_loads`
     /// then u32: `TestCache::SnapshotUse::unstorable_since`
+    /// then str: `TestCache::RuntimeInputs::encode`, empty unless the worker runs with `--test-worker-inputs`
     FileDone,
     /// 3 × str: failures, skips, todos (verbatim repeat-buffer bytes)
     RepeatBufs,

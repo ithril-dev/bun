@@ -1276,6 +1276,7 @@ fn fetch_impl<const ALLOW_GET_BODY: bool>(
             };
             file_path.add_current_drive();
             let temp_file_path: &[u8] = &file_path;
+            bun_sys::test_inputs::file(temp_file_path, bun_sys::test_inputs::Kind::Read);
 
             url_string = bun_url::file_url_from_string(&StringView::borrow_utf8(temp_file_path));
 

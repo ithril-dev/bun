@@ -343,6 +343,7 @@ fn spawn_maybe_sync(
     secondary_args_value: JSValue,
     bun_test_deadline: &mut Option<Timespec>,
 ) -> JsResult<JSValue> {
+    bun_sys::test_inputs::did(bun_sys::test_inputs::untracked::SPAWN);
     if is_sync {
         // We skip this on Windows due to test failures.
         #[cfg(not(windows))]

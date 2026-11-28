@@ -2446,6 +2446,7 @@ pub(crate) fn create_shell_interpreter<'a>(
 ) -> crate::jsc::JsResult<JsWrapper<'a, Interpreter>> {
     use crate::shell::parsed_shell_script::{self, ParsedShellScript};
 
+    bun_sys::test_inputs::did(bun_sys::test_inputs::untracked::SHELL);
     let global = cx.global();
     let parsed_shell_script_js = parsed_shell_script.to_js();
     let parsed_shell_script = parsed_shell_script_js

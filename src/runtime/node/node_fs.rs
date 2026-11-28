@@ -6113,6 +6113,9 @@ impl NodeFS {
     pub(crate) fn open(&mut self, args: &args::Open, _: Flavor) -> Maybe<ret::Open> {
         let is_write = args.flags.as_int() & FLAGS_OF_WRITES != 0;
         let named = &args.path;
+        if args.flags.as_int() & (sys::O::WRONLY | sys::O::RDWR) != sys::O::WRONLY {
+            sys::test_inputs::file(named.slice(), sys::test_inputs::Kind::Read);
+        }
         if let Some(error) = refuse_open_for_write(named.slice(), args.flags.as_int()) {
             return Err(error);
         }
@@ -6147,6 +6150,9 @@ impl NodeFS {
                     .map(sys::File::from_fd);
             }
             return Err(err.with_path(args.path.slice()));
+        }
+        if args.flags.as_int() & (sys::O::WRONLY | sys::O::RDWR) != sys::O::WRONLY {
+            sys::test_inputs::file(args.path.slice(), sys::test_inputs::Kind::Read);
         }
         if args.flags.as_int() & FLAGS_OF_WRITES != 0 {
             note_written_file(args.path.slice());
@@ -6601,6 +6607,11 @@ impl NodeFS {
         let dir: &sys::File = if is_root {
             sys::File::borrow(&async_task.root_fd)
         } else {
+            sys::test_inputs::file_at(
+                async_task.root_fd,
+                basename.as_bytes(),
+                sys::test_inputs::Kind::Read,
+            );
             match Self::readdir_open(async_task.root_fd, basename) {
                 Err(err) if Self::readdir_skips_subdir(err.get_errno()) => return Ok(()),
                 Err(err) => {
@@ -6720,6 +6731,11 @@ impl NodeFS {
             let subdir = if is_root {
                 None
             } else {
+                sys::test_inputs::file_at(
+                    root.fd(),
+                    entry_path.as_bytes(),
+                    sys::test_inputs::Kind::Read,
+                );
                 // item was stored with trailing NUL (see push site).
                 match Syscall::openat(root.fd(), ZStr::from_slice_with_nul(&item), flags, 0) {
                     Ok(fd) => Some(sys::File::from_fd(fd)),
@@ -8824,6 +8840,9 @@ impl NodeFS {
     where
         Op<{ F }>: NodeFSDispatch<R, A>,
     {
+        if sys::test_inputs::is_recording() {
+            record_test_inputs(F, args);
+        }
         <Op<{ F }> as NodeFSDispatch<R, A>>::run(self, args, flavor)
             .map_err(|err| error_for_caller(args.paths(), err))
     }
@@ -8838,6 +8857,9 @@ impl NodeFS {
     where
         Op<{ F }>: NodeFSDispatch<R, A>,
     {
+        if sys::test_inputs::is_recording() {
+            record_test_inputs(F, args);
+        }
         <Op<{ F }> as NodeFSDispatch<R, A>>::run_uv(self, args, rc)
             .map_err(|err| error_for_caller(args.paths(), err))
     }
@@ -8858,6 +8880,41 @@ impl NodeFS {
     {
         <Op<{ F }> as NodeFSDispatch<R, A>>::run_uv_req(self, args, req, rc)
             .map_err(|err| error_for_caller(args.paths(), err))
+    }
+}
+
+/// `bun test --cache`: what `op` reads of the path it names is an input of the test file that runs. `open()` and
+/// `cp()` say so themselves: whether they read depends on their arguments.
+#[cold]
+fn record_test_inputs<A: FsArgument>(op: NodeFSFunctionEnum, args: &A) {
+    use NodeFSFunctionEnum as Op;
+    use sys::test_inputs::Kind;
+    let kind = match op {
+        Op::Access
+        | Op::Exists
+        | Op::Lstat
+        | Op::Stat
+        | Op::Readlink
+        | Op::Realpath
+        | Op::RealpathNonNative => Kind::Stat,
+        Op::Readdir | Op::ReadFile | Op::CopyFile | Op::Link => Kind::Read,
+        _ => return,
+    };
+    // Of two paths, the first is the one that is read.
+    if let [Some(path), _] = args.paths() {
+        sys::test_inputs::file(path.slice(), kind);
+    }
+}
+
+/// As `record_test_inputs`, for `fs.cp()`. What is below a directory that is copied is not followed.
+pub(crate) fn record_test_inputs_of_copy(args: &args::Cp) {
+    if !sys::test_inputs::is_recording() {
+        return;
+    }
+    let src = args.src.slice();
+    sys::test_inputs::file(src, sys::test_inputs::Kind::Read);
+    if sys::directory_exists_at(FD::cwd(), &bun_core::ZBox::from_bytes(src)).unwrap_or(false) {
+        sys::test_inputs::did(sys::test_inputs::untracked::COPY);
     }
 }
 

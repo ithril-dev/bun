@@ -997,6 +997,9 @@ pub(crate) const TEST_ONLY_PARAMS: &[ParamType] = &[
         "--test-worker-records            (internal) As a --parallel worker, send the structured result of every test."
     ),
     parse_param!(
+        "--test-worker-inputs <STR>       (internal) As a --parallel worker, send what each test file reads below this directory."
+    ),
+    parse_param!(
         "--files-from <STR>...            Read test file paths from a file, one per line, besides those on the command line. For lists longer than a command line may be."
     ),
     parse_param!(
@@ -2449,6 +2452,7 @@ fn parse_test_command_options(args: &clap::Args<clap::Help>, ctx: Context<'_>) {
     };
     ctx.test_options.test_worker = args.flag(b"--test-worker");
     ctx.test_options.test_worker_records = args.flag(b"--test-worker-records");
+    ctx.test_options.test_worker_inputs = args.option(b"--test-worker-inputs").map(Box::from);
 
     if let Some(parallel_str) = args.option(b"--parallel") {
         let parsed: u32 = if !parallel_str.is_empty() {

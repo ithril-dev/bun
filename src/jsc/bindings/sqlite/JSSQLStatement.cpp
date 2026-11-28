@@ -112,6 +112,9 @@ public:
 using Bun::outPtr;
 using Bun::SqlitePtr;
 
+// `bun test --cache`: a database file that a test opens is an input of its result.
+extern "C" void Bun__TestInputs__recordDatabase(const char* path);
+
 // One-time sqlite3_config() calls. Must run before the FIRST sqlite3_open_v2
 // from EITHER bun:sqlite or node:sqlite (they share one library, and config
 // is SQLITE_MISUSE after init). extern "C" for the cross-TU forward-declare.
@@ -1625,6 +1628,7 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementOpenStatementFunction, (JSC::JSGlobalObje
         openFlags = JSC::toInt32(flags.asNumber());
     }
 
+    Bun__TestInputs__recordDatabase(path.legacyCStringPointer());
     SqlitePtr<sqlite3> db;
     int statusCode = sqlite3_open_v2(path.legacyCStringPointer(), outPtr(db), openFlags, nullptr);
 

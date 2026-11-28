@@ -2707,6 +2707,7 @@ impl TestCommand {
 
         // `exec()` never returns before process exit, so the heap allocation
         // outlives all observers.
+        TestCache::prepare(ctx);
         let mut env_loader: Box<DotEnv::Loader> = Box::new(DotEnv::Loader::init());
         crate::cli::startup_options::refuse_code_the_compiler_did_not_see();
         jsc::initialize(jsc::InitializeOptions {
@@ -3310,7 +3311,7 @@ impl TestCommand {
         // A file that `--cache` did not run was not loaded either. After the run, for the same reason.
         if let Some(cache) = reporter.cache.get() {
             for path in cache.inputs() {
-                vm.add_to_watcher_if_needed(path);
+                vm.add_to_watcher_if_needed(&path);
             }
         }
 

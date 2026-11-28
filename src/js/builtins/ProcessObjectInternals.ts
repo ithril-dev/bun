@@ -476,6 +476,40 @@ export function initializeNextTickQueue(process: NodeJS.Process, marker: NextTic
 type InternalEnvMap = Record<string, string>;
 type EditWindowsEnvVarCb = (key: string, value: null | string) => void;
 
+type RecordEnvRead = (name?: string) => void;
+
+// `bun test --cache`: process.env behind a proxy that tells `record` the name of each variable that is looked up,
+// and nothing when the variables are listed.
+export function recordingEnv(env: object, record: RecordEnvRead) {
+  const proxy = new Proxy(env, {
+    get(target, name) {
+      if (typeof name === "string") record(name);
+      // The accessors of the target read private fields of it.
+      return target[name];
+    },
+    has(target, name) {
+      if (typeof name === "string") record(name);
+      return name in target;
+    },
+    set(target, name, value, receiver) {
+      // An assignment through the proxy is one to the target, whose setter tells the process. One to an object
+      // that inherits from process.env is that object's own.
+      if (receiver !== proxy) return Reflect.set({ __proto__: null }, name, value, receiver);
+      target[name] = value;
+      return true;
+    },
+    getOwnPropertyDescriptor(target, name) {
+      if (typeof name === "string") record(name);
+      return Reflect.getOwnPropertyDescriptor(target, name);
+    },
+    ownKeys(target) {
+      record();
+      return Reflect.ownKeys(target);
+    },
+  });
+  return proxy;
+}
+
 export function windowsEnv(
   internalEnv: InternalEnvMap,
   envMapList: Array<string>,

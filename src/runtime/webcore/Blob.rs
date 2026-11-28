@@ -4576,6 +4576,9 @@ pub(crate) fn file(
         }
     }
 
+    if let PathOrFileDescriptor::Path(named) = &path {
+        bun_sys::test_inputs::file(named.slice(), bun_sys::test_inputs::Kind::Read);
+    }
     let blob = Blob::find_or_create_file_from_path(&mut path, global_object, false);
 
     if let Some(options) = options {

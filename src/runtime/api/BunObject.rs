@@ -1226,6 +1226,7 @@ pub(crate) fn mmap(cx: &mut JsScope<'_>, path: &[u8], options: &MMapOptions) -> 
             return Err(global_this.throw_invalid_arguments(format_args!("Path too long")));
         }
         let joined: &bun_core::ZStr = &joined;
+        bun_sys::test_inputs::file(joined.as_bytes(), bun_sys::test_inputs::Kind::Read);
         let graph = bun_standalone_graph::Graph::get_ref()
             .filter(|_| bun_standalone_graph::is_bun_standalone_file_path(joined));
         let embedded = graph.and_then(|graph| graph.find_data(joined));
@@ -1547,6 +1548,43 @@ pub(crate) mod environment_variables {
         // only backs `proxy_env_storage` for worker `cloneFrom`; ordering is
         // kept for spec parity.
         bun_core::handle_oom(env_map.put(slot.key, &stored.bytes));
+    }
+
+    /// `bun test --cache`: whether `process.env` is to be the proxy that says which variables are read.
+    #[unsafe(no_mangle)]
+    extern "C" fn Bun__TestInputs__wrapsEnv() -> bool {
+        bun_sys::test_inputs::wraps_env()
+    }
+
+    /// `name` is the variable that was read, or `None` when the variables were listed.
+    #[unsafe(no_mangle)]
+    extern "C" fn Bun__TestInputs__recordEnv(name: Option<&EncodedSlice<'_>>) {
+        if !bun_sys::test_inputs::is_recording() {
+            return;
+        }
+        match name {
+            Some(name) => bun_sys::test_inputs::env(Some(name.to_utf8().slice())),
+            None => bun_sys::test_inputs::env(None),
+        }
+    }
+
+    /// `name` is what `bun:sqlite` was asked to open.
+    ///
+    /// # Safety
+    /// `name` is NUL-terminated.
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn Bun__TestInputs__recordDatabase(name: *const core::ffi::c_char) {
+        if !bun_sys::test_inputs::is_recording() {
+            return;
+        }
+        // SAFETY: the caller's contract.
+        let mut path = unsafe { core::ffi::CStr::from_ptr(name) }.to_bytes();
+        if let Some(uri) = path.strip_prefix(b"file:") {
+            path = bun_core::strings::split_once_char(uri, b'?').map_or(uri, |(path, _)| path);
+        }
+        if !path.is_empty() && !path.starts_with(b":") {
+            bun_sys::test_inputs::file(path, bun_sys::test_inputs::Kind::Read);
+        }
     }
 
     fn get_env_value<'a>(

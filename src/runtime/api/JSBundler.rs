@@ -1872,6 +1872,7 @@ pub(crate) mod js_bundler {
 
     /// `Bun.build(config)`
     pub(crate) fn build(cx: &mut JsScope<'_>, config: JsLocal<'_>) -> JsResult<JSValue> {
+        bun_sys::test_inputs::did(bun_sys::test_inputs::untracked::BUILD);
         let global_this = cx.global();
         let config = config.to_js();
         if !config.is_object() {

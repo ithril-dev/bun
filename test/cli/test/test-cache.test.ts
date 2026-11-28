@@ -346,14 +346,58 @@ function takeRan(cwd: string): string[] {
   return names;
 }
 
-/** Every stored entry: path relative to the cache directory -> contents. */
-function entries(cacheDir: string): Record<string, string> {
+/** Every file of the cache that holds a list or a result: path relative to the cache directory -> contents. */
+function cacheFiles(cacheDir: string): Record<string, string> {
   if (!existsSync(cacheDir)) return {};
   const found: Record<string, string> = {};
   for (const name of readdirSync(cacheDir, { recursive: true }) as string[]) {
     const path = join(cacheDir, name);
     if (/^[0-9a-f]{64}$/.test(name.split(/[\\/]/).at(-1)!))
       found[name.replaceAll("\\", "/")] = readFileSync(path, "utf8");
+  }
+  return found;
+}
+
+/**
+ * The key of the result that goes with `list`, the file that a test file's key names: a hash of that key and of
+ * what the list says the test file read. Each field is hashed after its length.
+ */
+function resultKey(list: string): string {
+  const hasher = new Bun.CryptoHasher("sha256");
+  const count = (n: bigint) => {
+    const bytes = Buffer.alloc(8);
+    bytes.writeBigUInt64LE(n);
+    hasher.update(bytes);
+  };
+  const field = (bytes: Buffer) => {
+    count(BigInt(bytes.length));
+    hasher.update(bytes);
+  };
+  field(Buffer.from("bun-test-cache result 1"));
+  field(Buffer.from(/^key ([0-9a-f]{64})$/m.exec(list)![1], "hex"));
+  for (const [, kind, state, name] of list.matchAll(/^input (\S+) (\S+) (\S+)$/gm)) {
+    field(Buffer.from(kind));
+    field(Buffer.from(name === "%" ? "" : name.replace(/%([0-9A-F]{2})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16))), "latin1"));
+    field(Buffer.from(state));
+  }
+  count(2n ** 64n - 2n);
+  return hasher.digest("hex");
+}
+
+/** Where the result of the list at `listPath` is: both paths are relative to the cache directory. */
+function resultPath(cacheDir: string, listPath: string): string {
+  const key = resultKey(readFileSync(join(cacheDir, listPath), "utf8"));
+  return `${listPath.split("/")[0]}/${key.slice(0, 2)}/${key}`;
+}
+
+/** Every stored result: path of its list (which has the key of the test file), relative to the cache directory -> contents. */
+function entries(cacheDir: string): Record<string, string> {
+  const files = cacheFiles(cacheDir);
+  const found: Record<string, string> = {};
+  for (const [path, text] of Object.entries(files)) {
+    if (!text.startsWith("bun-test-cache-inputs ")) continue;
+    const result = files[resultPath(cacheDir, path)];
+    if (result !== undefined) found[path] = result;
   }
   return found;
 }
@@ -388,7 +432,7 @@ describe.concurrent("bun test --cache replay", () => {
     const stored = entries(join(cwd, ".test-cache"));
     expect(Object.keys(stored).sort()).toEqual(
       Object.values(first.keys)
-        .map(key => `v2/${key.slice(0, 2)}/${key}`)
+        .map(key => `v3/${key.slice(0, 2)}/${key}`)
         .sort(),
     );
 
@@ -420,11 +464,11 @@ describe.concurrent("bun test --cache replay", () => {
     const key = first.keys["sub/counts.test.ts"];
     const stored = entries(join(cwd, ".test-cache"));
 
-    expect(Object.keys(stored)).toEqual([`v2/${key.slice(0, 2)}/${key}`]);
+    expect(Object.keys(stored)).toEqual([`v3/${key.slice(0, 2)}/${key}`]);
     expect(withoutTimes(Object.values(stored)[0])).toBe(
       [
-        "bun-test-cache-entry 2",
-        `key ${key}`,
+        "bun-test-cache-entry 3",
+        `key ${resultPath(join(cwd, ".test-cache"), `v3/${key.slice(0, 2)}/${key}`).split("/").at(-1)}`,
         "file sub/counts.test.ts",
         "pass 2",
         "skip 1",
@@ -620,7 +664,7 @@ describe.concurrent("bun test --cache replay", () => {
     ["garbage", () => "not an entry"],
     ["empty", () => ""],
     ["cut short", (entry: string) => entry.replace(/end\n$/, "")],
-    ["of another format", (entry: string) => entry.replace("bun-test-cache-entry 2", "bun-test-cache-entry 1")],
+    ["of another format", (entry: string) => entry.replace("bun-test-cache-entry 3", "bun-test-cache-entry 1")],
     ["of another key", (entry: string) => entry.replace(/^key ../m, "key zz")],
     ["without a count", (entry: string) => entry.replace(/^pass \d+\n/m, "")],
     ["with a count that is no number", (entry: string) => entry.replace(/^pass \d+$/m, "pass many")],
@@ -643,8 +687,8 @@ describe.concurrent("bun test --cache replay", () => {
     takeRan(cwd);
     const stored = entries(cacheDir);
     const key = first.keys["b.test.ts"];
-    const path = `v2/${key.slice(0, 2)}/${key}`;
-    writeFileSync(join(cacheDir, path), corrupt(stored[path]));
+    const path = `v3/${key.slice(0, 2)}/${key}`;
+    writeFileSync(join(cacheDir, resultPath(cacheDir, path)), corrupt(stored[path]));
 
     const second = await run(cwd);
     expect(takeRan(cwd)).toEqual(["b"]);
@@ -757,7 +801,7 @@ describe.concurrent("bun test --cache and what a result depends on", () => {
     expect(first.stderr).toContain("Bailed out after 1 failure");
     expect(first.exitCode).toBe(1);
     expect(Object.keys(entries(join(cwd, ".test-cache")))).toEqual([
-      `v2/${first.keys["a.test.ts"].slice(0, 2)}/${first.keys["a.test.ts"]}`,
+      `v3/${first.keys["a.test.ts"].slice(0, 2)}/${first.keys["a.test.ts"]}`,
     ]);
 
     const second = await run(cwd, ["--cache", "--bail"]);
@@ -1552,8 +1596,11 @@ describe.concurrent("bun test --cache and what it cannot follow", () => {
     const cwd = String(dir);
     for (let i = 0; i < 3; i++) {
       const result = await run(cwd);
+      // The glob lists the directory that the first run makes the cache and the log in: while that is new,
+      // b.test.ts, which runs after it in the same global, is not stored.
+      const ran = takeRan(cwd).filter(name => i === 0 || name !== "b" || !statement.includes("import.meta.glob"));
       expect({
-        ran: takeRan(cwd).sort(),
+        ran: ran.sort(),
         skips: result.skips,
         key: result.keys["a.test.ts"],
         exitCode: result.exitCode,
@@ -1706,7 +1753,7 @@ describe.concurrent("bun test --cache --parallel", () => {
     const stored = entries(join(cwd, ".test-cache"));
     expect(Object.keys(stored).sort()).toEqual(
       Object.values(first.keys)
-        .map(key => `v2/${key.slice(0, 2)}/${key}`)
+        .map(key => `v3/${key.slice(0, 2)}/${key}`)
         .sort(),
     );
 
@@ -1826,7 +1873,7 @@ describe.concurrent("bun test --cache --parallel", () => {
     expect(first.stderr).toContain("(worker crashed: exit code 7)");
     expect(Object.keys(entries(join(cwd, ".test-cache"))).sort()).toEqual(
       ["a.test.ts", "b.test.ts", "c.test.ts"]
-        .map(file => `v2/${first.keys[file].slice(0, 2)}/${first.keys[file]}`)
+        .map(file => `v3/${first.keys[file].slice(0, 2)}/${first.keys[file]}`)
         .sort(),
     );
     expect(first.exitCode).toBe(1);
@@ -1934,7 +1981,7 @@ describe.concurrent("bun test --cache --parallel", () => {
     }
     const stored = entries(cacheDir);
     expect(Object.keys(stored)).toHaveLength(8);
-    for (const entry of Object.values(stored)) expect(entry).toMatch(/^bun-test-cache-entry 2\n[^]*\nend\n$/);
+    for (const entry of Object.values(stored)) expect(entry).toMatch(/^bun-test-cache-entry 3\n[^]*\nend\n$/);
     // Nothing is left of the files that were renamed into place.
     expect((readdirSync(cacheDir, { recursive: true }) as string[]).filter(name => name.endsWith(".tmp"))).toEqual([]);
 
@@ -2323,10 +2370,15 @@ describe.concurrent("bun test --cache and where the project is", () => {
 
 describe.concurrent("bun test --cache housekeeping", () => {
   const day = 24 * 60 * 60;
-  const entryPath = (cacheDir: string, key: string) => join(cacheDir, "v2", key.slice(0, 2), key);
+  const entryPath = (cacheDir: string, key: string) => join(cacheDir, "v3", key.slice(0, 2), key);
   const age = (path: string, seconds: number) => {
     const then = Date.now() / 1000 - seconds;
     utimesSync(path, then, then);
+  };
+  /** Of what is stored for the test file with `key`: the list of what it read, and the result beside it. */
+  const ageStored = (cacheDir: string, key: string, seconds: number) => {
+    age(join(cacheDir, resultPath(cacheDir, `v3/${key.slice(0, 2)}/${key}`)), seconds);
+    age(entryPath(cacheDir, key), seconds);
   };
 
   test("the cache directory says what it is", async () => {
@@ -2348,7 +2400,7 @@ describe.concurrent("bun test --cache housekeeping", () => {
     using dir = tempDir("test-cache-trim", loggedFixture);
     const cwd = String(dir);
     const cacheDir = join(cwd, ".test-cache");
-    const trimFile = join(cacheDir, "v2", "trim.txt");
+    const trimFile = join(cacheDir, "v3", "trim.txt");
 
     const first = await run(cwd);
     expect(first.stderr).toContain("cache trim 0");
@@ -2356,7 +2408,7 @@ describe.concurrent("bun test --cache housekeeping", () => {
     expect(Math.abs(trimmedAt - Date.now() / 1000)).toBeLessThan(day);
 
     // The last trim was a minute ago: nothing is looked at, however old.
-    for (const key of Object.values(first.keys)) age(entryPath(cacheDir, key), 30 * day);
+    for (const key of Object.values(first.keys)) ageStored(cacheDir, key, 30 * day);
     writeFileSync(join(cwd, "b.test.ts"), logged("b") + "// edited\n");
     const second = await run(cwd);
     expect(second.stderr).not.toContain("cache trim");
@@ -2371,7 +2423,7 @@ describe.concurrent("bun test --cache housekeeping", () => {
 
     // The last trim was two days ago. The entry of the b.test.ts that is gone is six days old, and so are a
     // file that never became an entry and an entry of an earlier format. The entries in use are as old, until they are used.
-    for (const key of [...Object.values(first.keys), second.keys["b.test.ts"]]) age(entryPath(cacheDir, key), 6 * day);
+    for (const key of [...Object.values(first.keys), second.keys["b.test.ts"]]) ageStored(cacheDir, key, 6 * day);
     const abandoned = entryPath(cacheDir, first.keys["a.test.ts"]) + ".1f-2e.tmp";
     writeFileSync(abandoned, "");
     age(abandoned, 6 * day);
@@ -2380,7 +2432,7 @@ describe.concurrent("bun test --cache housekeeping", () => {
     writeFileSync(earlier, "bun-test-cache-entry 1\n");
     age(earlier, 6 * day);
     // Not an entry: it stays, whatever its age.
-    const foreign = join(cacheDir, "v2", "notes.txt");
+    const foreign = join(cacheDir, "v3", "notes.txt");
     writeFileSync(foreign, "");
     age(foreign, 6 * day);
     writeFileSync(trimFile, `${Math.floor(Date.now() / 1000) - 2 * day}\n`);
@@ -2390,7 +2442,7 @@ describe.concurrent("bun test --cache housekeeping", () => {
     expect(third.stderr).toContain("cache trim 2");
     expect(Object.keys(entries(cacheDir)).sort()).toEqual(
       Object.values(second.keys)
-        .map(key => `v2/${key.slice(0, 2)}/${key}`)
+        .map(key => `v3/${key.slice(0, 2)}/${key}`)
         .sort(),
     );
     expect({ abandoned: existsSync(abandoned), earlier: existsSync(earlier), foreign: existsSync(foreign) }).toEqual({
@@ -2402,7 +2454,7 @@ describe.concurrent("bun test --cache housekeeping", () => {
     expect(third.exitCode).toBe(0);
 
     // An entry that is younger than five days stays.
-    age(entryPath(cacheDir, second.keys["a.test.ts"]), 4 * day);
+    ageStored(cacheDir, second.keys["a.test.ts"], 4 * day);
     writeFileSync(join(cwd, "a.test.ts"), logged("a") + "// edited\n");
     writeFileSync(trimFile, `${Math.floor(Date.now() / 1000) - 2 * day}\n`);
     const fourth = await run(cwd);
@@ -2435,13 +2487,13 @@ describe.concurrent("bun test --cache housekeeping", () => {
 
     // What the cache did not put there stays, and so does the directory that holds it.
     writeFileSync(join(cacheDir, "mine.txt"), "");
-    writeFileSync(join(cacheDir, "v2", "notes.txt"), "");
+    writeFileSync(join(cacheDir, "v3", "notes.txt"), "");
     const kept = await run(cwd, ["--clear-cache"]);
     expect(kept.stderr).toContain("Removed 3 cached test results");
     expect((readdirSync(cacheDir, { recursive: true }) as string[]).sort()).toEqual([
       "mine.txt",
-      "v2",
-      join("v2", "notes.txt"),
+      "v3",
+      join("v3", "notes.txt"),
     ]);
     expect(kept.exitCode).toBe(0);
   });

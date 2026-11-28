@@ -535,13 +535,22 @@ impl<'a> Coordinator<'a> {
         self.max_worker_peak_rss_mb = self.max_worker_peak_rss_mb.max(rd.u32());
         rd.str().clone_into(&mut self.workers[slot].first_loads);
         let snapshot_use = rd.u32();
+        let inputs = rd.str();
         if let Some(cache) = self.reporter.cache.get() {
             let tests = self
                 .test_records
                 .get(idx)
                 .map_or(&[][..], |file| &file.tests);
             let path = self.schedule.path(idx);
-            cache.store_from_worker(path, counted, unhandled, elapsed_ns, snapshot_use, tests);
+            cache.store_from_worker(
+                path,
+                counted,
+                unhandled,
+                elapsed_ns,
+                snapshot_use,
+                inputs,
+                tests,
+            );
             // Only a JUnit report reads them again.
             if !self.reporter.jest.reports_to_junit
                 && let Some(file) = self.test_records.get_mut(idx)

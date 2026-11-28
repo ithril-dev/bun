@@ -737,6 +737,38 @@ impl<'a> Parser<'a, '_> {
                     self.ctx.test_options.cache_env = cache_env;
                 }
 
+                for (name, message) in [
+                    (
+                        &b"cacheInputs"[..],
+                        &b"cacheInputs must be an array of strings"[..],
+                    ),
+                    (
+                        &b"cacheExclude"[..],
+                        &b"cacheExclude must be an array of strings"[..],
+                    ),
+                ] {
+                    let Some(expr) = test.get(name) else {
+                        continue;
+                    };
+                    let ExprData::EArray(items) = &expr.data else {
+                        self.add_error(expr.loc, message)?;
+                        return Ok(());
+                    };
+                    let mut patterns: Vec<Box<[u8]>> = Vec::new();
+                    for item in items.items.slice() {
+                        let ExprData::EString(pattern) = &item.data else {
+                            self.add_error(item.loc, message)?;
+                            return Ok(());
+                        };
+                        patterns.push(estring_to_owned(pattern, self.bump));
+                    }
+                    if name == b"cacheInputs" {
+                        self.ctx.test_options.cache_inputs = patterns;
+                    } else {
+                        self.ctx.test_options.cache_exclude = patterns;
+                    }
+                }
+
                 if let Some(expr) = test.get(b"randomize") {
                     self.expect(&expr, ExprTag::EBoolean)?;
                     randomize_from_config = expr.as_bool();

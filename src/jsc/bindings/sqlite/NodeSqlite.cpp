@@ -96,6 +96,7 @@ static constexpr bool lazy_sqlite3_has_session = true;
 #endif
 
 // Defined in JSSQLStatement.cpp so bun:sqlite (which does not depend on this file) owns it.
+extern "C" void Bun__TestInputs__recordDatabase(const char* path);
 extern "C" void Bun__sqliteCheckpointForTermination(sqlite3*);
 
 // process.versions.sqlite — the loaded library's version if a library has
@@ -813,6 +814,7 @@ bool JSDatabaseSync::open(JSGlobalObject* globalObject, ThrowScope& scope)
     auto utf8 = tryUTF8(globalObject, scope, m_location);
     RETURN_IF_EXCEPTION(scope, false);
     SqlitePtr<sqlite3> db;
+    Bun__TestInputs__recordDatabase(utf8.legacyCStringPointer());
     int r = sqlite3_open_v2(utf8.legacyCStringPointer(), outPtr(db), flags, nullptr);
     if (r != SQLITE_OK) {
         if (db) {

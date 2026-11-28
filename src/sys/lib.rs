@@ -1098,6 +1098,7 @@ pub use mmap::Mmap;
 #[cfg(test)]
 mod native_test_shims;
 pub mod private_copy;
+pub mod test_inputs;
 pub use file::{File, MaybeOwnedFile, ReadToEndResult};
 pub mod dir;
 pub use dir::*;

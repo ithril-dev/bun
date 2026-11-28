@@ -43,6 +43,8 @@ extern "C" bool Bun__getEnvValue(JSGlobalObject* globalObject, const EncodedSlic
 extern "C" void Bun__setEnvValue(JSGlobalObject* globalObject, const BunString* name, const BunString* value);
 extern "C" bool Bun__Node__ProcessPendingDeprecation;
 extern "C" bool isBunTest;
+extern "C" bool Bun__TestInputs__wrapsEnv();
+extern "C" void Bun__TestInputs__recordEnv(const EncodedSlice* name);
 
 namespace Bun {
 
@@ -1037,6 +1039,37 @@ RefPtr<SharedEnvStore> ensureSharedEnvStoreForWorker(Zig::GlobalObject* globalOb
         JSC::AOT::hostDidReplaceProperty(globalObject, envIdentifier.impl());
 
     return store;
+}
+
+JSC_DEFINE_HOST_FUNCTION(jsRecordEnvRead, (JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
+{
+    JSValue name = callFrame->argument(0);
+    if (!name.isString()) {
+        Bun__TestInputs__recordEnv(nullptr);
+        return JSValue::encode(jsUndefined());
+    }
+    auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
+    String string = asString(name)->value(globalObject);
+    RETURN_IF_EXCEPTION(scope, {});
+    EncodedSlice slice = toEncodedSlice(string);
+    Bun__TestInputs__recordEnv(&slice);
+    return JSValue::encode(jsUndefined());
+}
+
+JSObject* recordReadsOfEnvironmentVariables(Zig::GlobalObject* globalObject, JSObject* env)
+{
+    if (!Bun__TestInputs__wrapsEnv()) [[likely]]
+        return env;
+    VM& vm = globalObject->vm();
+    auto scope = DECLARE_THROW_SCOPE(vm);
+    JSC::JSFunction* wrap = JSC::JSFunction::create(vm, globalObject, processObjectInternalsRecordingEnvCodeGenerator(vm), globalObject);
+    RETURN_IF_EXCEPTION(scope, nullptr);
+    JSC::MarkedArgumentBuffer args;
+    args.append(env);
+    args.append(JSC::JSFunction::create(vm, globalObject, 1, "recordEnvRead"_s, jsRecordEnvRead, ImplementationVisibility::Private));
+    JSValue result = JSC::profiledCall(globalObject, JSC::ProfilingReason::API, wrap, JSC::getCallData(wrap), globalObject->globalThis(), args);
+    RETURN_IF_EXCEPTION(scope, nullptr);
+    return asObject(result);
 }
 
 JSObject* createEnvironmentVariablesMap(Zig::GlobalObject* globalObject)

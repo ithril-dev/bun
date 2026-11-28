@@ -1087,4 +1087,6 @@ export default b.declarations(
   b.excluded("builtins/CommonJS", "createRequireCache"),
   // The test runner's own. In the program it would be compiled with the files under test, which are to come out as in an executable.
   b.excluded("builtins/useFakeTimers", "createPerformance"),
+  // `bun test --cache` alone makes it, and a compiled run has no cache (`TestCache::bypass_reason`).
+  b.excluded("builtins/ProcessObjectInternals", "recordingEnv"),
 );

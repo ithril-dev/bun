@@ -21,7 +21,7 @@ use super::coordinator::{Coordinator, abort_handler};
 use super::frame::{self, Frame};
 use super::worker::{SpawnContext, Worker};
 use crate::Command;
-use crate::cli::test::test_cache::SnapshotUse;
+use crate::cli::test::test_cache::{self as TestCache, SnapshotUse};
 use crate::cli::test::timings::Timings;
 use crate::test_command::{self, CommandLineReporter, TestCommand};
 use crate::test_runner::bun_test::FirstLast;
@@ -93,7 +93,10 @@ pub(crate) fn run_as_coordinator(
         }
         envps.push(env.map.to_envp());
     }
-    let mut argv = build_worker_argv(ctx, reporter.cache.get().is_some())?;
+    let mut argv = build_worker_argv(
+        ctx,
+        reporter.cache.get().map(TestCache::Cache::project_root),
+    )?;
 
     let runs_compiled_code = crate::cli::run_compiled::runs_compiled_code();
     let mut timings = reporter.timings.take();
@@ -288,7 +291,10 @@ impl Argv {
 /// (`--path-ignore-patterns`, `--changed`), `--reporter-outfile`,
 /// `--pass-with-no-tests`, `--parallel` itself — are intentionally not
 /// forwarded.
-fn build_worker_argv(ctx: &Command::ContextData, stores_results: bool) -> crate::Result<Argv> {
+fn build_worker_argv(
+    ctx: &Command::ContextData,
+    stores_results_below: Option<&[u8]>,
+) -> crate::Result<Argv> {
     let (opts, runtime) = (&ctx.test_options, &ctx.runtime_options);
 
     let mut argv = Argv::default();
@@ -297,7 +303,9 @@ fn build_worker_argv(ctx: &Command::ContextData, stores_results: bool) -> crate:
     argv.push(b"test");
     argv.push(b"--test-worker");
     // `--cache` stores what each test of a file was, which a worker otherwise sends for a report only.
-    argv.flag("--test-worker-records", stores_results);
+    argv.flag("--test-worker-records", stores_results_below.is_some());
+    // And what each file read of the project, which the stored result depends on.
+    argv.pairs("--test-worker-inputs", stores_results_below);
     // Not everything in the file has a flag below.
     argv.option("--config", opts.config_file.as_deref().map(BStr::new));
     argv.0.append(&mut execution_flags(ctx).0);
@@ -525,6 +533,7 @@ impl RunningFile {
         link: &CoordinatorLink,
         reporter: &CommandLineReporter,
         vm: &VirtualMachine,
+        inputs: Option<&TestCache::InputTracker>,
     ) {
         let mut growth = self.resident_at_start.map(growth_since).unwrap_or_default();
         if self.resident_at_start.is_none() && crate::cli::run_compiled::logs_accounts() {
@@ -540,6 +549,7 @@ impl RunningFile {
             link.emit(frame::Kind::RefusedChange, |wf| wf.str(&refusal));
         }
         let first_loads = first_loads(vm);
+        let inputs = inputs.map_or(Vec::new(), |inputs| inputs.end_file().encode());
         link.emit(frame::Kind::FileDone, |wf| {
             wf.u32(link.file_idx.get());
             let before = frame::counters(&mut self.before);
@@ -553,6 +563,7 @@ impl RunningFile {
             wf.u32(growth.peak);
             wf.str(&first_loads);
             wf.u32(SnapshotUse::of(reporter).unstorable_since(self.before_snapshots));
+            wf.str(&inputs);
         });
     }
 }
@@ -562,6 +573,7 @@ fn run_files(
     reporter: &'static CommandLineReporter,
     vm: &VirtualMachine,
     link: &CoordinatorLink,
+    inputs: Option<TestCache::InputTracker>,
 ) -> u32 {
     let end = bun_sys::File::from_fd(Fd::from_uv(3));
     if !link.channel.adopt(vm, end) {
@@ -597,6 +609,9 @@ fn run_files(
 
         link.file_idx.set(idx);
         link.emit(frame::Kind::FileStart, |wf| wf.u32(idx));
+        if let Some(inputs) = &inputs {
+            inputs.begin_file();
+        }
 
         let running = RunningFile {
             before: reporter.summary(),
@@ -626,7 +641,7 @@ fn run_files(
             Global::mimalloc_cleanup(false);
         }
         reporter.jest.default_timeout_override.set(u32::MAX);
-        running.emit_done(link, reporter, vm);
+        running.emit_done(link, reporter, vm, inputs.as_ref());
     }
     files_run
 }
@@ -759,7 +774,11 @@ pub(crate) fn run_as_worker(
     vm.event_loop().ensure_waker();
 
     let link = reporter.worker.get_or_init(CoordinatorLink::default);
-    let files_run = vm.run_with_api_lock(|| run_files(reporter, vm, link));
+    let inputs = ctx.test_options.test_worker_inputs.as_deref().map(|root| {
+        TestCache::start_recording_in_worker(root);
+        TestCache::InputTracker::new(vm)
+    });
+    let files_run = vm.run_with_api_lock(|| run_files(reporter, vm, link, inputs));
     crate::cli::run_compiled::log_account_of_process(format_args!("worker | files {files_run}"));
 
     // Test hook, like BUN_TEST_WORKER_EXIT_BEFORE_READY. A test can't otherwise reproduce a crash during exit.

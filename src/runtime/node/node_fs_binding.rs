@@ -230,6 +230,7 @@ impl Binding {
             ParsedAsyncArgs::Rejected(error) => return reject_before_schedule(global, None, error),
         };
         let vm: &VirtualMachine = global.bun_vm();
+        fs::record_test_inputs_of_copy(&cp_args);
         Ok(AsyncCpTask::create(&cx, self, cp_args, vm))
     }
 
@@ -241,6 +242,7 @@ impl Binding {
 
         // `defer args.deinit()` → `Drop` on `cp_args` (its `PathLike` fields).
         let cp_args = args::Cp::from_js(global, &mut slice)?;
+        fs::record_test_inputs_of_copy(&cp_args);
 
         // R-2: blocking syscall — `&mut NodeFS` scoped to the call, no JS re-entry.
         match self.node_fs.with_mut(|nfs| nfs.cp(&cp_args, Flavor::Sync)) {
@@ -283,6 +285,7 @@ impl Binding {
         let is_bunfs = bun_standalone_graph::Graph::get_ref()
             .is_some_and(|graph| graph.owns_directory(rd_args.path.slice()));
         if rd_args.recursive && !is_bunfs {
+            bun_sys::test_inputs::file(rd_args.path.slice(), bun_sys::test_inputs::Kind::Read);
             return Ok(AsyncReaddirRecursiveTask::create(
                 &cx, &rd_args, vm, callback,
             ));

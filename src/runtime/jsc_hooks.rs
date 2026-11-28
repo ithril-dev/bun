@@ -1751,6 +1751,9 @@ fn transpile_source_code_of_any_provenance<const DATA_ONLY: bool>(
 
     let path: &Fs::Path = &extra.path;
     let (loader, module_type): (Loader, ModuleType) = (extra.loader.get(), extra.module_type.get());
+    if args.virtual_source.is_none() {
+        bun_sys::test_inputs::module(path.text);
+    }
 
     let disable_transpilying = args.flags.disable_transpiling();
     let specifier = args.specifier;

@@ -10,13 +10,17 @@
 //!
 //! No absolute path is hashed, so a copy of the project elsewhere has the same keys.
 //!
+//! The key says what is known before a file runs. What the file reads while it runs (`bun_sys::test_inputs`) is
+//! stored under the key as a list, and the result under a second key: the first, and what each thing on the list
+//! is now. A lookup reads the list, looks at each thing and then looks for the result (Go's `testlog`).
+//!
 //! `Cache` is one run's view of the directory: `replay_hits` before the files run, then `after_file` after each
 //! one that this process runs, or `store_from_worker` for each one that a worker of `--parallel` has run.
 //!
 //! `trim` and `clear` remove entries: the ones that no run has used for days, or all of them.
 
 use core::cell::{Cell, RefCell};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
 
 use bstr::BStr;
@@ -30,6 +34,7 @@ use bun_paths::Path;
 use bun_ptr::Interned;
 use bun_resolver::fs::FileSystem;
 use bun_sha_hmac::SHA256;
+use bun_sys::test_inputs::{self, Kind as ReadKind, Recorded, untracked};
 
 use crate::Command;
 use crate::cli::test::module_graph_scan::{ContentHash, Contents, ModuleGraphScan, Untracked};
@@ -45,12 +50,24 @@ use crate::test_runner::snapshot::snapshot_file_path_of;
 pub(crate) type Key = [u8; SHA256::DIGEST];
 
 /// Bump when what is hashed, or how, changes.
-const KEY_FORMAT: &[u8] = b"bun-test-cache v3";
+const KEY_FORMAT: &[u8] = b"bun-test-cache v4";
 const DEFAULT_SUBDIR: &[u8] = b"@test@";
 
 /// The subdirectory of the cache directory. Bump with `ENTRY_FORMAT`.
-const ENTRIES_SUBDIR: &[u8] = b"v2";
-const ENTRY_FORMAT: &[u8] = b"bun-test-cache-entry 2";
+const ENTRIES_SUBDIR: &[u8] = b"v3";
+const ENTRY_FORMAT: &[u8] = b"bun-test-cache-entry 3";
+/// The first line of the file that a file's key names: what the file read when it last passed.
+const RECORD_FORMAT: &[u8] = b"bun-test-cache-inputs 1";
+/// Hashed first in the key of a result.
+const RESULT_KEY_FORMAT: &[u8] = b"bun-test-cache result 1";
+/// A file that was modified this long before a test file began to run, or later, may have been written while it
+/// ran: what it holds now is not what the test read. The clock of a file system is behind the clock of the
+/// system by up to a tick.
+const MODIFIED_MARGIN_NS: i128 = 100_000_000;
+/// The same, of a time that has no fraction of a second: the file system may keep whole seconds only.
+const MODIFIED_MARGIN_COARSE_NS: i128 = 2_000_000_000;
+/// `[test] cacheInputs` that matches more files than this is not what it was meant to say.
+const MAX_CACHE_INPUTS: usize = 100_000;
 /// The last line of an entry: one that lacks it was cut short.
 const ENTRY_END: &[u8] = b"end";
 
@@ -457,6 +474,11 @@ fn global_key(
     }
     hasher.end();
 
+    for (path, hash) in cache_inputs(inputs, &ctx.test_options.cache_inputs)? {
+        hasher.file(&path, hash.as_ref());
+    }
+    hasher.end();
+
     let cache_env = &ctx.test_options.cache_env;
     let mut variables: Vec<(&[u8], &[u8])> = (loader.map.map.iter())
         .filter(|(name, _)| is_tracked_env(name, cache_env))
@@ -473,6 +495,73 @@ fn global_key(
         key: hasher.finish(),
         has_lockfile,
     })
+}
+
+fn entries_in(dir: &[u8]) -> Vec<(Box<[u8]>, bun_sys::EntryKind)> {
+    let mut entries = Vec::new();
+    let Ok(dir) = bun_sys::Dir::open(dir) else {
+        return entries;
+    };
+    let mut iterator = bun_sys::dir_iterator::iterate(dir.fd());
+    while let Ok(Some(entry)) = iterator.next() {
+        entries.push((entry.name.slice_u8().into(), entry.kind));
+    }
+    entries
+}
+
+/// `[test] cacheInputs`: the files that the patterns name, below the working directory, sorted. A pattern is a
+/// glob, a file (which may be missing) or a directory, which stands for every file in it. `node_modules` and
+/// `.git` are not looked into, and a link to a directory is not followed.
+fn cache_inputs(
+    inputs: &mut Inputs<'_>,
+    patterns: &[Box<[u8]>],
+) -> Result<Vec<ConfigFile>, Uncacheable> {
+    use bun_sys::EntryKind;
+    let root = inputs.top_level_dir;
+    let mut found: BTreeMap<Box<[u8]>, Option<ContentHash>> = BTreeMap::new();
+    for pattern in patterns {
+        let pattern = pattern.strip_prefix(b"./").unwrap_or(pattern);
+        let is_glob = bun_glob::scan::is_glob(pattern);
+        let top = match is_glob {
+            true => Path::resolve(&[root, &bun_glob::scan::glob_parent(pattern)]),
+            false => Path::resolve(&[root, &bun_paths::portable::from_portable(pattern)]),
+        };
+        if !is_glob && !bun_sys::directory_exists_at(bun_sys::Fd::cwd(), &top).unwrap_or(false) {
+            found.insert(inputs.relative(&top), inputs.file(&top)?);
+            continue;
+        }
+        let mut dirs = vec![top];
+        while let Some(dir) = dirs.pop() {
+            for (name, kind) in entries_in(&dir) {
+                if name.as_ref() == b"node_modules" || name.as_ref() == b".git" {
+                    continue;
+                }
+                let path = Path::from_parts(&[dir.as_bytes(), &name]);
+                let is_file = match kind {
+                    EntryKind::Directory => {
+                        dirs.push(path);
+                        continue;
+                    }
+                    EntryKind::File => true,
+                    EntryKind::SymLink | EntryKind::Unknown => bun_sys::stat(&path)
+                        .is_ok_and(|stat| bun_sys::is_regular_file(stat.st_mode as _)),
+                    _ => false,
+                };
+                let relative = inputs.relative(&path);
+                if !is_file || (is_glob && !bun_glob::r#match(pattern, &relative).matches()) {
+                    continue;
+                }
+                let hash = inputs.file(&path)?;
+                found.insert(relative, hash);
+                if found.len() > MAX_CACHE_INPUTS {
+                    return Err(format!(
+                        "cacheInputs names more than {MAX_CACHE_INPUTS} files"
+                    ));
+                }
+            }
+        }
+    }
+    Ok(found.into_iter().collect())
 }
 
 /// What a test file depends on: itself and the local modules it imports, transitively.
@@ -599,6 +688,288 @@ fn file_key(
     hash_deps(&mut hasher, &deps, &configs);
     hasher.file(b"snapshot", snapshot.as_ref());
     Ok(hasher.finish())
+}
+
+/// The key of the result of a file that read `inputs` while it ran, and found them as they say.
+fn result_key(file_key: &Key, inputs: &[Input]) -> Key {
+    let mut hasher = KeyHasher::new();
+    hasher.field(RESULT_KEY_FORMAT);
+    hasher.field(file_key);
+    for input in inputs {
+        hasher.field(input.kind.name());
+        hasher.field(&input.name);
+        hasher.field(&input.state);
+    }
+    hasher.end();
+    hasher.finish()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum InputKind {
+    /// A path that was asked about: whether it is there, what it is, how long it is.
+    Stat,
+    /// A path that was opened: what the file holds, or which names the directory has.
+    Read,
+    /// An environment variable that was looked up.
+    Env,
+    /// The environment variables were listed: every name and value.
+    AllEnv,
+}
+
+impl InputKind {
+    const ALL: [(InputKind, &'static [u8]); 4] = [
+        (InputKind::Stat, b"stat"),
+        (InputKind::Read, b"read"),
+        (InputKind::Env, b"env"),
+        (InputKind::AllEnv, b"allenv"),
+    ];
+
+    fn name(self) -> &'static [u8] {
+        Self::ALL[self as usize].1
+    }
+}
+
+/// One thing that a test file read while it ran, and what it was.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
+struct Input {
+    kind: InputKind,
+    /// A path relative to the working directory, with `/`, or the name of a variable. `*` for `AllEnv`.
+    name: Box<[u8]>,
+    /// One word. Of a path: `absent`, `file:<SHA-256 of its bytes>`, `dir:<SHA-256 of its names>`, `size:<bytes>`,
+    /// `dir` or `other`. Of a variable: `unset` or `set:<SHA-256 of its value>`.
+    state: Box<[u8]>,
+}
+
+impl Input {
+    /// What changed, for `BUN_DEBUG_TEST_CACHE`.
+    fn shown(&self) -> String {
+        match self.kind {
+            InputKind::Stat | InputKind::Read => format!("{}", BStr::new(&self.name)),
+            InputKind::Env => format!("env {}", BStr::new(&self.name)),
+            InputKind::AllEnv => "the environment".into(),
+        }
+    }
+}
+
+/// What a test file read when it last passed, as stored under its key: `input <kind> <state> <name>` lines.
+fn encode_record(key: &Key, test_file: &[u8], inputs: &[Input]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let _ = writeln!(out, "{}", BStr::new(RECORD_FORMAT));
+    let _ = writeln!(out, "key {}", bun_core::fmt::hex_lower(key));
+    let _ = writeln!(out, "file {}", BStr::new(test_file));
+    for input in inputs {
+        let _ = write!(
+            out,
+            "input {} {} ",
+            BStr::new(input.kind.name()),
+            BStr::new(&input.state)
+        );
+        write_word(&mut out, &input.name);
+        out.push(b'\n');
+    }
+    let _ = writeln!(out, "{}", BStr::new(ENTRY_END));
+    out
+}
+
+/// `None`: not the list of this format for `key`.
+fn decode_record(bytes: &[u8], key: &Key) -> Option<Vec<Input>> {
+    let body = bytes.strip_suffix(b"\n")?;
+    let mut lines = strings::split(body, b"\n");
+    if lines.next()? != RECORD_FORMAT {
+        return None;
+    }
+    let hex = format!("{}", bun_core::fmt::hex_lower(key));
+    let mut inputs = Vec::new();
+    let (mut has_key, mut ended) = (false, false);
+    for line in lines {
+        if ended {
+            return None;
+        }
+        if line == ENTRY_END {
+            ended = true;
+            continue;
+        }
+        let (name, value) = strings::split_once_char(line, b' ')?;
+        match name {
+            b"key" if value == hex.as_bytes() && !has_key => has_key = true,
+            b"key" => return None,
+            b"input" => {
+                // A file on disk can have any number of these lines.
+                if inputs.len() >= test_inputs::MAX_INPUTS + 1 {
+                    return None;
+                }
+                let mut words = strings::split(value, b" ");
+                let kind = words.next()?;
+                let (kind, _) = (InputKind::ALL.iter()).find(|(_, name)| *name == kind)?;
+                let state = words.next().filter(|state| !state.is_empty())?;
+                let name = read_word(words.next()?)?;
+                if words.next().is_some() {
+                    return None;
+                }
+                inputs.push(Input {
+                    kind: *kind,
+                    name,
+                    state: state.into(),
+                });
+            }
+            _ => {}
+        }
+    }
+    (has_key && ended).then_some(inputs)
+}
+
+/// What a test file read while it ran, as the process that ran it knows it.
+pub(crate) struct RuntimeInputs {
+    recorded: Recorded,
+    /// When the file began to run, or the first of the files that it shares a global with: Unix nanoseconds.
+    started_ns: u64,
+    /// The file shares its global with the files that ran before it in the process, so what they read is here too.
+    shared: bool,
+}
+
+impl RuntimeInputs {
+    /// For the `FileDone` frame of a `--parallel` worker.
+    pub(crate) fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        let _ = writeln!(out, "t {}", self.started_ns);
+        let _ = writeln!(out, "u {}", self.recorded.untracked);
+        if self.shared {
+            out.extend_from_slice(b"c\n");
+        }
+        if self.recorded.all_env {
+            out.extend_from_slice(b"E\n");
+        }
+        for name in &self.recorded.env {
+            out.extend_from_slice(b"e ");
+            write_word(&mut out, name);
+            out.push(b'\n');
+        }
+        for (path, kind) in &self.recorded.files {
+            out.extend_from_slice(match kind {
+                ReadKind::Stat => b"s ",
+                ReadKind::Read => b"r ",
+            });
+            write_word(&mut out, path);
+            out.push(b'\n');
+        }
+        for path in &self.recorded.modules {
+            out.extend_from_slice(b"m ");
+            write_word(&mut out, path);
+            out.push(b'\n');
+        }
+        out.extend_from_slice(b".\n");
+        out
+    }
+
+    /// `None`: not what `encode` writes, or cut short. Test code can write to the worker's channel.
+    fn decode(bytes: &[u8]) -> Option<RuntimeInputs> {
+        let body = bytes.strip_suffix(b".\n")?;
+        let mut inputs = RuntimeInputs {
+            recorded: Recorded::new(),
+            started_ns: 0,
+            shared: false,
+        };
+        let mut has_start = false;
+        for line in strings::split(body, b"\n") {
+            if line.is_empty() {
+                continue;
+            }
+            let (tag, value) = strings::split_once_char(line, b' ').unwrap_or((line, b""));
+            match tag {
+                b"t" => {
+                    inputs.started_ns = read_number(value)?;
+                    has_start = true;
+                }
+                b"u" => inputs.recorded.untracked = read_number(value)?,
+                b"c" => inputs.shared = true,
+                b"E" => inputs.recorded.all_env = true,
+                b"e" => {
+                    inputs.recorded.env.insert(read_word(value)?);
+                }
+                b"m" => {
+                    inputs.recorded.modules.insert(read_word(value)?);
+                }
+                b"s" | b"r" => {
+                    let kind = match tag {
+                        b"s" => ReadKind::Stat,
+                        _ => ReadKind::Read,
+                    };
+                    inputs.recorded.files.insert(read_word(value)?, kind);
+                }
+                _ => return None,
+            }
+        }
+        let recorded = &inputs.recorded;
+        let count = recorded.files.len() + recorded.modules.len() + recorded.env.len();
+        (has_start && count <= test_inputs::MAX_INPUTS).then_some(inputs)
+    }
+}
+
+/// Follows what the test files of one process read: this one's, when a cache is here, or a `--parallel` worker's.
+pub(crate) struct InputTracker {
+    /// The files share a global (no `--isolate`, or `--isolate=modules`): a module that one of them loaded, and
+    /// what it read then, is not loaded again for the next. So each file has read what those before it have.
+    /// The modules themselves are not handed on: an edit to one test file would run every file after it.
+    shared: bool,
+    so_far: RefCell<Recorded>,
+    started_ns: Cell<u64>,
+}
+
+impl InputTracker {
+    pub(crate) fn new(vm: &VirtualMachine) -> InputTracker {
+        InputTracker {
+            shared: !vm.test_isolation_enabled.get() || vm.test_isolation_state.shares_global.get(),
+            so_far: RefCell::new(Recorded::new()),
+            started_ns: Cell::new(0),
+        }
+    }
+
+    pub(crate) fn begin_file(&self) {
+        if self.shared && self.started_ns.get() != 0 {
+            return;
+        }
+        // What was read before the first file, or between two that share nothing, is of no file.
+        drop(test_inputs::take());
+        (self.started_ns).set(bun_core::time::nano_timestamp().max(1) as u64);
+    }
+
+    pub(crate) fn end_file(&self) -> RuntimeInputs {
+        let mut so_far = self.so_far.borrow_mut();
+        match self.shared {
+            true => so_far.merge(test_inputs::take()),
+            false => *so_far = test_inputs::take(),
+        }
+        RuntimeInputs {
+            recorded: so_far.clone(),
+            started_ns: self.started_ns.get(),
+            shared: self.shared,
+        }
+    }
+}
+
+/// `--cache` was asked for, or this is a worker of a run that stores: `process.env` has to say what is read of
+/// it. Before the first global object is made.
+pub(crate) fn prepare(ctx: &Command::ContextData) {
+    if ctx.test_options.cache == Some(true) || ctx.test_options.test_worker_inputs.is_some() {
+        test_inputs::wrap_env();
+    }
+}
+
+/// What is below the project but is never an input: the cache itself, and the directory for temporary files.
+fn not_inputs(project_root: &[u8]) -> Vec<Box<[u8]>> {
+    let top_level_dir = FileSystem::get().top_level_dir();
+    let temporary = Path::resolve(&[top_level_dir, bun_resolver::fs::RealFS::tmpdir_path()]);
+    (cache_dir().into_iter().chain([temporary]))
+        .filter(|dir| {
+            matches!(bun_paths::strip_prefix(dir, project_root), Some(below) if !below.is_empty())
+        })
+        .map(|dir| dir.as_bytes().into())
+        .collect()
+}
+
+/// A `--parallel` worker of a run that stores results: records what its files read below `project_root`.
+pub(crate) fn start_recording_in_worker(project_root: &[u8]) {
+    test_inputs::start(project_root, not_inputs(project_root));
 }
 
 /// How a test of a stored file ended. A file with any other ending is not stored.
@@ -958,6 +1329,77 @@ struct Outcome {
     snapshots: u32,
     /// `None`: one of them is not a test of a file that can be stored.
     tests: Option<Vec<TestRecord>>,
+    /// `None`: what the file read is not known.
+    inputs: Option<RuntimeInputs>,
+}
+
+/// When a file was last modified, or the directory that would hold it: Unix nanoseconds.
+#[derive(Clone, Copy)]
+struct Modified {
+    ns: i128,
+    /// The time has no fraction of a second.
+    is_coarse: bool,
+}
+
+impl Modified {
+    fn of(stat: &bun_sys::Stat) -> Modified {
+        let time = bun_sys::stat_mtime(stat);
+        Modified {
+            ns: i128::from(time.sec) * 1_000_000_000 + i128::from(time.nsec),
+            is_coarse: time.nsec == 0,
+        }
+    }
+
+    /// Whether it may have been since `started_ns` that it was modified.
+    fn is_since(self, started_ns: u64) -> bool {
+        let margin = match self.is_coarse {
+            true => MODIFIED_MARGIN_COARSE_NS,
+            false => MODIFIED_MARGIN_NS,
+        };
+        self.ns + margin >= i128::from(started_ns)
+    }
+}
+
+/// What tells a file from itself after a change, for as long as one run lasts.
+type StatSignature = (u64, i64, i128, i64, i64);
+
+fn stat_signature(stat: &bun_sys::Stat) -> StatSignature {
+    let changed = bun_sys::stat_ctime(stat);
+    (
+        stat.st_ino as u64,
+        stat.st_size as i64,
+        Modified::of(stat).ns,
+        changed.sec,
+        changed.nsec,
+    )
+}
+
+fn hex_state(prefix: &str, hash: &ContentHash) -> Box<[u8]> {
+    format!("{prefix}{}", bun_core::fmt::hex_lower(hash))
+        .into_bytes()
+        .into()
+}
+
+/// The names in a directory, whatever they name.
+fn hash_names(dir: &[u8]) -> bun_sys::Result<ContentHash> {
+    let dir = bun_sys::Dir::open(dir)?;
+    let mut names: Vec<Box<[u8]>> = Vec::new();
+    let mut iterator = bun_sys::dir_iterator::iterate(dir.fd());
+    while let Some(entry) = iterator.next()? {
+        names.push(entry.name.slice_u8().into());
+    }
+    names.sort_unstable();
+    let mut hasher = KeyHasher::new();
+    for name in &names {
+        hasher.field(name);
+    }
+    Ok(hasher.finish())
+}
+
+fn hash_value(value: &[u8]) -> ContentHash {
+    let mut hash: ContentHash = [0; SHA256::DIGEST];
+    SHA256::hash(value, &mut hash);
+    hash
 }
 
 fn now_ns() -> u64 {
@@ -986,10 +1428,24 @@ pub(crate) struct Cache {
     needs_lines: bool,
     /// The tests of the file that this process is running.
     tests: RefCell<Option<Vec<TestRecord>>>,
-    /// Under `--watch`: every file that a key has hashed, or looked for. A file that is not run is not loaded,
-    /// so nothing else watches what it depends on.
-    inputs: Vec<Box<[u8]>>,
+    /// Under `--watch`: every file that a key has hashed, or looked for, and every file that a test file read when
+    /// it ran. A file that is not run is not loaded, so nothing else watches what it depends on.
+    inputs: RefCell<Vec<Box<[u8]>>>,
+    watches: bool,
     explain: bool,
+    /// What the files that this process runs read.
+    tracker: InputTracker,
+    /// Of the keys: what a test file loads that is in it is not listed again as something it read.
+    scan: Option<ModuleGraphScan>,
+    /// The modules of the preloads, relative to the working directory: in every key.
+    preload_modules: BTreeSet<Box<[u8]>>,
+    /// The directory of the lockfile, or the working directory: only what is below it is an input.
+    project_root: Box<[u8]>,
+    /// The environment as it was before a test could change it.
+    env: BTreeMap<Box<[u8]>, Box<[u8]>>,
+    cache_env: Vec<Box<[u8]>>,
+    /// By absolute path: what a file or a directory was when this run last looked, and what told it then.
+    states: RefCell<HashMap<Box<[u8]>, (StatSignature, Box<[u8]>)>>,
 }
 
 impl Cache {
@@ -1042,12 +1498,17 @@ impl Cache {
 
         let mut keys = StringHashMap::default();
         for test_file in test_files {
-            let key = match &shared {
-                Ok((scan, global)) => file_key(global, &mut inputs, scan, test_file.as_bytes()),
-                Err(why) => Err(why.clone()),
+            let relative = relative_to_root(top_level_dir, test_file.as_bytes());
+            let excluded_by = (ctx.test_options.cache_exclude.iter())
+                .find(|glob| bun_glob::r#match(glob, &relative).matches());
+            let key = match (&shared, excluded_by) {
+                (_, Some(glob)) => Err(format!("cacheExclude has \"{}\"", BStr::new(glob))),
+                (Ok((scan, global)), None) => {
+                    file_key(global, &mut inputs, scan, test_file.as_bytes())
+                }
+                (Err(why), None) => Err(why.clone()),
             };
             if explain {
-                let relative = relative_to_root(top_level_dir, test_file.as_bytes());
                 let relative = BStr::new(&relative);
                 match &key {
                     Ok(key) => explain_line(format_args!(
@@ -1067,6 +1528,7 @@ impl Cache {
         if explain {
             Output::flush();
         }
+        let project_root: Box<[u8]> = inputs.project_root.into();
         let mut watched: Vec<Box<[u8]>> = Vec::new();
         if vm.is_watcher_enabled() {
             watched.extend(inputs.files.into_keys());
@@ -1075,6 +1537,22 @@ impl Cache {
             }
         }
         let root = dir?;
+        let scan = shared.ok().map(|(scan, _)| scan);
+        let mut preload_modules = BTreeSet::new();
+        if let Some(scan) = &scan {
+            for preload in find_files_of_preloads(vm, &ctx.preloads) {
+                if let Ok(deps) = file_deps(scan, top_level_dir, &preload) {
+                    preload_modules.extend(deps.modules.into_iter().map(|(path, _)| path));
+                }
+            }
+        }
+        let loader: &bun_dotenv::Loader = vm.transpiler.get().env();
+        let env = (loader.map.map.iter())
+            .map(|(name, value)| (Box::from(&**name), Box::from(&*value.value)))
+            .collect();
+        if !keys.is_empty() {
+            test_inputs::start(&project_root, not_inputs(&project_root));
+        }
         Some(Cache {
             entries_dir: Path::from_parts(&[root.as_bytes(), ENTRIES_SUBDIR]),
             root,
@@ -1085,8 +1563,16 @@ impl Cache {
             seed_is_drawn: ctx.test_options.seed_is_drawn,
             needs_lines: ctx.test_options.reporters.junit,
             tests: RefCell::new(Some(Vec::new())),
-            inputs: watched,
+            inputs: RefCell::new(watched),
+            watches: vm.is_watcher_enabled(),
             explain,
+            tracker: InputTracker::new(vm),
+            scan,
+            preload_modules,
+            project_root,
+            env,
+            cache_env: ctx.test_options.cache_env.clone(),
+            states: RefCell::new(HashMap::new()),
         })
     }
 
@@ -1094,9 +1580,191 @@ impl Cache {
         self.hits.get()
     }
 
-    /// Under `--watch`, what the watcher has to watch for the files that were not run.
-    pub(crate) fn inputs(&self) -> impl Iterator<Item = &[u8]> {
-        self.inputs.iter().map(|path| &**path)
+    /// Under `--watch`, what the watcher has to watch for the files that were not run, and what those that ran read.
+    pub(crate) fn inputs(&self) -> Vec<Box<[u8]>> {
+        self.inputs.take()
+    }
+
+    /// Only what is read below it is an input: what a `--parallel` worker has to be told.
+    pub(crate) fn project_root(&self) -> &[u8] {
+        &self.project_root
+    }
+
+    /// What `path` is now, as the one word of an `Input`, and when it became that.
+    fn file_state(&self, path: &[u8], kind: ReadKind) -> bun_sys::Result<(Box<[u8]>, Modified)> {
+        use bun_sys::{E, FileKind};
+        let stat = match bun_sys::stat(&Path::from(path)) {
+            Ok(stat) => stat,
+            Err(err) if matches!(err.get_errno(), E::ENOENT | E::ENOTDIR) => {
+                // What makes or removes it modifies the directory that holds it, or one above that.
+                let holder = (bun_paths::ancestors(path).skip(1))
+                    .find_map(|dir| bun_sys::stat(&Path::from(dir)).ok());
+                let modified = holder.map_or(
+                    Modified {
+                        ns: i128::MAX / 2,
+                        is_coarse: false,
+                    },
+                    |stat| Modified::of(&stat),
+                );
+                return Ok((Box::from(&b"absent"[..]), modified));
+            }
+            Err(err) => return Err(err),
+        };
+        let modified = Modified::of(&stat);
+        let file_kind = bun_sys::kind_from_mode(stat.st_mode as _);
+        let state: Box<[u8]> = match (file_kind, kind) {
+            (FileKind::File, ReadKind::Stat) => {
+                format!("size:{}", stat.st_size).into_bytes().into()
+            }
+            (FileKind::Directory, ReadKind::Stat) => Box::from(&b"dir"[..]),
+            (FileKind::File | FileKind::Directory, ReadKind::Read) => {
+                let signature = stat_signature(&stat);
+                if let Some((known, state)) = self.states.borrow().get(path)
+                    && *known == signature
+                {
+                    return Ok((state.clone(), modified));
+                }
+                let state = match file_kind {
+                    FileKind::File => {
+                        let contents = bun_sys::File::read_from(bun_sys::Fd::cwd(), path)?;
+                        hex_state("file:", &hash_value(&contents))
+                    }
+                    _ => hex_state("dir:", &hash_names(path)?),
+                };
+                (self.states.borrow_mut()).insert(path.into(), (signature, state.clone()));
+                state
+            }
+            // Reading a FIFO would wait for its writer.
+            _ => Box::from(&b"other"[..]),
+        };
+        Ok((state, modified))
+    }
+
+    fn env_state(&self, name: &[u8]) -> Box<[u8]> {
+        match self.env.get(name) {
+            Some(value) => hex_state("set:", &hash_value(value)),
+            None => Box::from(&b"unset"[..]),
+        }
+    }
+
+    fn all_env_state(&self) -> Box<[u8]> {
+        let mut hasher = KeyHasher::new();
+        for (name, value) in &self.env {
+            if !UNTRACKED_ENV.contains(&&**name) {
+                hasher.field(name);
+                hasher.field(value);
+            }
+        }
+        hex_state("set:", &hasher.finish())
+    }
+
+    fn absolute(&self, relative: &[u8]) -> Path {
+        Path::resolve(&[
+            FileSystem::get().top_level_dir(),
+            &bun_paths::portable::from_portable(relative),
+        ])
+    }
+
+    /// What `input` is now. `None`: it cannot be read.
+    fn current_state(&self, input: &Input) -> Option<Box<[u8]>> {
+        let kind = match input.kind {
+            InputKind::Env => return Some(self.env_state(&input.name)),
+            InputKind::AllEnv => return Some(self.all_env_state()),
+            InputKind::Stat => ReadKind::Stat,
+            InputKind::Read => ReadKind::Read,
+        };
+        let path = self.absolute(&input.name);
+        if self.watches {
+            self.inputs.borrow_mut().push(path.as_bytes().into());
+        }
+        (self.file_state(&path, kind).ok()).map(|(state, _)| state)
+    }
+
+    /// What the file read, as it is stored. `Err`: why its result cannot be stored.
+    fn inputs_of(&self, test_file: &[u8], read: &RuntimeInputs) -> Result<Vec<Input>, String> {
+        let top_level_dir = FileSystem::get().top_level_dir();
+        let who = match read.shared {
+            true => "it, or a file that ran before it in the same process,",
+            false => "it",
+        };
+        let untracked = [
+            (untracked::SPAWN, "spawned a child process"),
+            (untracked::SHELL, "ran a shell command"),
+            (untracked::BUILD, "called Bun.build()"),
+            (untracked::COPY, "copied a directory with fs.cp()"),
+            (untracked::TOO_MANY, "read too many files or variables"),
+        ];
+        if let Some((_, what)) =
+            (untracked.iter()).find(|(bit, _)| read.recorded.untracked & bit != 0)
+        {
+            return Err(format!("{who} {what}"));
+        }
+        // The modules that the key has hashed.
+        let in_key = match &self.scan {
+            Some(scan) => file_deps(scan, top_level_dir, test_file)?.modules,
+            None => Vec::new(),
+        };
+        let mut inputs = Vec::new();
+        let files = (read.recorded.files.iter()).map(|(path, kind)| (path, *kind));
+        // A file that was read both ways is listed once: `files` has it.
+        let modules = (read.recorded.modules.iter())
+            .filter(|path| !read.recorded.files.contains_key(*path))
+            .map(|path| (path, ReadKind::Read));
+        for (path, kind) in files.chain(modules) {
+            // A worker says what it will: only what a file of the project could have read is looked at.
+            if bun_paths::strip_prefix(path, &self.project_root).is_none() {
+                continue;
+            }
+            let mut name = relative_to_root(top_level_dir, path);
+            if name.is_empty() {
+                name = Box::from(&b"."[..]);
+            }
+            let is_in_key = (in_key
+                .binary_search_by(|(module, _)| module.cmp(&name))
+                .is_ok())
+                || self.preload_modules.contains(&name);
+            if is_in_key {
+                continue;
+            }
+            let shown = BStr::new(&name);
+            let (state, modified) = self
+                .file_state(path, kind)
+                .map_err(|err| format!("cannot read {shown}: {}", BStr::new(err.name())))?;
+            if modified.is_since(read.started_ns) {
+                return Err(format!("{shown} was modified while it ran, or just before"));
+            }
+            if self.watches {
+                self.inputs.borrow_mut().push(path.clone());
+            }
+            inputs.push(Input {
+                kind: match kind {
+                    ReadKind::Stat => InputKind::Stat,
+                    ReadKind::Read => InputKind::Read,
+                },
+                name,
+                state,
+            });
+        }
+        if read.recorded.all_env {
+            inputs.push(Input {
+                kind: InputKind::AllEnv,
+                name: Box::from(&b"*"[..]),
+                state: self.all_env_state(),
+            });
+        } else {
+            for name in &read.recorded.env {
+                if is_tracked_env(name, &self.cache_env) || UNTRACKED_ENV.contains(&&**name) {
+                    continue;
+                }
+                inputs.push(Input {
+                    kind: InputKind::Env,
+                    name: name.clone(),
+                    state: self.env_state(name),
+                });
+            }
+        }
+        inputs.sort_unstable();
+        Ok(inputs)
     }
 
     /// `<entries dir>/<first byte of the key>`, and the entry in it.
@@ -1107,32 +1775,52 @@ impl Cache {
         (dir, entry)
     }
 
-    /// `Err`: why the file has to run, or `None` if `begin` has said why it has no key.
-    fn lookup(&self, test_file: &[u8]) -> Result<Entry, Option<&'static str>> {
+    /// The stored result, and the two files that hold it. `Err`: why the file has to run, or `None` if `begin`
+    /// has said why it has no key.
+    fn lookup(&self, test_file: &[u8]) -> Result<(Entry, [Path; 2]), Option<String>> {
         let key = self.keys.get(test_file).ok_or(None)?;
-        let (_, path) = self.entry_path(key);
-        let bytes = bun_sys::File::read_from(bun_sys::Fd::cwd(), path.as_bytes())
-            .map_err(|_| Some("no entry"))?;
-        let entry = Entry::decode(&bytes, key).ok_or(Some("the entry is not valid"))?;
-        if self.needs_lines && !entry.has_lines {
-            return Err(Some("the entry has no line numbers for the JUnit report"));
+        let no_entry = || Some(String::from("no entry"));
+        let (_, record_path) = self.entry_path(key);
+        let bytes = bun_sys::File::read_from(bun_sys::Fd::cwd(), record_path.as_bytes())
+            .map_err(|_| no_entry())?;
+        let mut inputs = decode_record(&bytes, key)
+            .ok_or_else(|| Some(String::from("the list of what it read is not valid")))?;
+        // What the list says is what was found when it was written: what is found now names the result.
+        let mut changed = None;
+        for input in &mut inputs {
+            let now = (self.current_state(input)).unwrap_or_else(|| Box::from(&b"unreadable"[..]));
+            if now != input.state {
+                changed = changed.or_else(|| Some(input.shown()));
+                input.state = now;
+            }
         }
-        Ok(entry)
+        let result = result_key(key, &inputs);
+        let (_, path) = self.entry_path(&result);
+        let bytes = bun_sys::File::read_from(bun_sys::Fd::cwd(), path.as_bytes()).map_err(
+            |_| match changed {
+                Some(input) => Some(format!("{input} changed")),
+                None => no_entry(),
+            },
+        )?;
+        let entry = Entry::decode(&bytes, &result)
+            .ok_or_else(|| Some(String::from("the entry is not valid")))?;
+        if self.needs_lines && !entry.has_lines {
+            return Err(Some(String::from(
+                "the entry has no line numbers for the JUnit report",
+            )));
+        }
+        Ok((entry, [record_path, path]))
     }
 
-    /// Says that the entry is in use, for `trim`. Most hits write nothing.
-    fn touch(&self, test_file: &[u8]) {
-        let Some(key) = self.keys.get(test_file) else {
-            return;
-        };
-        let (_, path) = self.entry_path(key);
-        let Ok(stat) = bun_sys::stat(&path) else {
+    /// Says that a file of the cache is in use, for `trim`. Most hits write nothing.
+    fn touch(path: &Path) {
+        let Ok(stat) = bun_sys::stat(path) else {
             return;
         };
         let now = unix_seconds();
         if now - bun_sys::stat_mtime(&stat).sec >= TOUCH_INTERVAL_SECONDS {
             let now = bun_sys::TimeLike { sec: now, nsec: 0 };
-            let _ = bun_sys::utimens(&path, now, now);
+            let _ = bun_sys::utimens(path, now, now);
         }
     }
 
@@ -1150,14 +1838,17 @@ impl Cache {
         // Of the hits so far: what runs after them is counted on top.
         let mut replayed: u64 = 0;
         for &test_file in test_files {
-            let found = self.lookup(test_file.as_bytes()).and_then(|entry| {
-                match replayed + entry.counts() <= MAX_COUNTS {
-                    true => Ok(entry),
-                    false => Err(Some("the run would count too many tests")),
+            let found = self.lookup(test_file.as_bytes()).and_then(|found| {
+                match replayed + found.0.counts() <= MAX_COUNTS {
+                    true => Ok(found),
+                    false => Err(Some(String::from("the run would count too many tests"))),
                 }
             });
             let entry = match found {
-                Ok(entry) => entry,
+                Ok((entry, paths)) => {
+                    paths.iter().for_each(Self::touch);
+                    entry
+                }
                 Err(why) => {
                     if self.explain
                         && let Some(why) = why
@@ -1169,7 +1860,6 @@ impl Cache {
                     continue;
                 }
             };
-            self.touch(test_file.as_bytes());
             replayed += entry.counts();
             reporter.update_summary(|summary| {
                 summary.files += 1;
@@ -1222,6 +1912,7 @@ impl Cache {
 
     pub(crate) fn before_file(&self, reporter: &CommandLineReporter) -> BeforeFile {
         self.tests.replace(Some(Vec::new()));
+        self.tracker.begin_file();
         BeforeFile {
             summary: reporter.summary(),
             unhandled_errors: reporter.jest.unhandled_errors_between_tests.get(),
@@ -1262,13 +1953,14 @@ impl Cache {
                 elapsed_ns: now_ns().saturating_sub(before.started_ns),
                 snapshots: SnapshotUse::of(reporter).unstorable_since(before.snapshots),
                 tests: self.tests.replace(Some(Vec::new())),
+                inputs: Some(self.tracker.end_file()),
             },
         );
     }
 
     /// Stores the result of `test_file`, which a worker of `--parallel` has run to its end: `counted`,
-    /// `unhandled_errors`, `elapsed_ns` and `snapshots` are what its `FileDone` said, `tests` what its
-    /// `TestDone` frames had after the line to print.
+    /// `unhandled_errors`, `elapsed_ns`, `snapshots` and `inputs` (`RuntimeInputs::encode`) are what its
+    /// `FileDone` said, `tests` what its `TestDone` frames had after the line to print.
     pub(crate) fn store_from_worker(
         &self,
         test_file: &[u8],
@@ -1276,6 +1968,7 @@ impl Cache {
         unhandled_errors: u32,
         elapsed_ns: u64,
         snapshots: u32,
+        inputs: &[u8],
         tests: &[Box<[u8]>],
     ) {
         if !self.keys.contains_key(test_file) {
@@ -1295,6 +1988,7 @@ impl Cache {
                 elapsed_ns,
                 snapshots,
                 tests,
+                inputs: RuntimeInputs::decode(inputs),
             },
         );
     }
@@ -1320,7 +2014,7 @@ impl Cache {
             tests: outcome.tests.unwrap_or_default(),
         };
         let relative = relative_to_root(FileSystem::get().top_level_dir(), test_file);
-        let reasons = [
+        let reasons: [(bool, &str); 10] = [
             (failed, "it did not pass"),
             // "No test matched" is an error of the run, not a result of the file.
             (entry.pass + entry.skip + entry.todo == 0, "no test ran"),
@@ -1349,18 +2043,36 @@ impl Cache {
                 strings::contains_char(&relative, b'\n'),
                 "its path has a newline",
             ),
+            (outcome.inputs.is_none(), "what it read is not known"),
         ];
-        if let Some(why) = (reasons.iter()).find_map(|&(applies, why)| applies.then_some(why)) {
-            if self.explain {
-                explain_line(format_args!(
-                    "cache nostore {} ({why})",
-                    BStr::new(&relative)
-                ));
-                Output::flush();
+        let why = (reasons.iter()).find_map(|&(applies, why)| applies.then(|| why.to_owned()));
+        let inputs = match (why, &outcome.inputs) {
+            (None, Some(read)) => {
+                // Before the inputs are looked at: a cache directory inside the project is a new name in a
+                // directory that the file may have listed.
+                let _ = bun_sys::Dir::borrow(&bun_sys::Fd::cwd()).make_path(&self.entries_dir);
+                self.inputs_of(test_file, read)
             }
-            return;
-        }
-        match self.write(key, &entry.encode(key, &relative)) {
+            (why, _) => Err(why.unwrap_or_default()),
+        };
+        let inputs = match inputs {
+            Ok(inputs) => inputs,
+            Err(why) => {
+                if self.explain {
+                    explain_line(format_args!(
+                        "cache nostore {} ({why})",
+                        BStr::new(&relative)
+                    ));
+                    Output::flush();
+                }
+                return;
+            }
+        };
+        // The result first: a list without it is a miss, a result without its list is never found.
+        let result = result_key(key, &inputs);
+        let written = (self.write(&result, &entry.encode(&result, &relative)))
+            .and_then(|()| self.write(key, &encode_record(key, &relative, &inputs)));
+        match written {
             Ok(()) => {
                 if self.explain {
                     explain_line(format_args!("cache store {}", BStr::new(&relative)));
@@ -1482,8 +2194,15 @@ fn sweep(root: &[u8], unused_since: Option<i64>) -> u32 {
                     Some(since) => bun_sys::stat(&entry)
                         .is_ok_and(|stat| bun_sys::stat_mtime(&stat).sec < since),
                 };
-                if is_unused && bun_sys::unlink(&entry).is_ok() {
-                    removed += u32::from(!name.ends_with(TMP_SUFFIX));
+                if !is_unused {
+                    continue;
+                }
+                // A result has a list beside it, under the key of its test file: one is counted.
+                let is_result = !name.ends_with(TMP_SUFFIX)
+                    && bun_sys::File::read_from(bun_sys::Fd::cwd(), entry.as_bytes())
+                        .is_ok_and(|text| !text.starts_with(RECORD_FORMAT));
+                if bun_sys::unlink(&entry).is_ok() {
+                    removed += u32::from(is_result);
                 }
             }
             if unused_since.is_none() {

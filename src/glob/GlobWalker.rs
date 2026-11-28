@@ -120,6 +120,8 @@ impl AccessorDirIter for SyscallDirIter {
 
     #[inline]
     fn iterate(dir: &Dir) -> Self {
+        // `bun test --cache`: the names in a directory that a glob looks through are an input of the test.
+        Syscall::test_inputs::file_at(dir.fd(), b".", Syscall::test_inputs::Kind::Read);
         SyscallDirIter {
             value: DirIterator::iterate(dir.fd()),
         }
@@ -144,6 +146,11 @@ impl Accessor for SyscallAccessor {
     }
 
     fn statat(handle: &Dir, path: &ZStr) -> Maybe<Stat> {
+        Syscall::test_inputs::file_at(
+            handle.fd(),
+            path.as_bytes(),
+            Syscall::test_inputs::Kind::Stat,
+        );
         #[cfg(windows)]
         {
             return statat_windows(handle.fd(), path);
@@ -154,6 +161,11 @@ impl Accessor for SyscallAccessor {
 
     /// Like statat but does not follow symlinks.
     fn lstatat(handle: &Dir, path: &ZStr) -> Maybe<Stat> {
+        Syscall::test_inputs::file_at(
+            handle.fd(),
+            path.as_bytes(),
+            Syscall::test_inputs::Kind::Stat,
+        );
         #[cfg(windows)]
         {
             return statat_windows(handle.fd(), path);

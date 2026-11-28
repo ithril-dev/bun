@@ -294,6 +294,7 @@ impl RuntimeTranspilerStore {
         aot_package_config: Option<std::sync::Arc<bun_resolver::tsconfig_json::TSConfigJSON>>,
         module_loader: JSValue,
     ) -> *mut c_void {
+        bun_sys::test_inputs::module(path.text);
         let path_text = Box::<[u8]>::from(path.text);
         let promise: *mut JSInternalPromise = JSInternalPromise::create(global_object);
 

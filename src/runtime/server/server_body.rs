@@ -672,6 +672,9 @@ impl AnyRoute {
         headers: Option<&FetchHeaders>,
         path: &mut Node::PathOrFileDescriptor<'static>,
     ) -> JsResult<AnyRoute> {
+        if let Node::PathOrFileDescriptor::Path(named) = &*path {
+            bun_sys::test_inputs::file(named.slice(), bun_sys::test_inputs::Kind::Read);
+        }
         // The file/static route doesn't ref it.
         let blob = <Blob as BlobExt>::find_or_create_file_from_path(path, global, false);
 
