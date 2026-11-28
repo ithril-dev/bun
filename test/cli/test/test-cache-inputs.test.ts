@@ -406,7 +406,8 @@ describe.concurrent("bun test --cache and a file that a test reads", () => {
       ran: ["many", "too-many"],
       miss: "data/2999.txt changed",
     });
-  });
+    // Four runs over 13,000 files: next to the other tests of this file, a debug build needs more than the default.
+  }, 30_000);
 
   // `dereference` keeps macOS from cloning the directory in one system call, which is not followed (and not stored).
   test.each([
@@ -845,6 +846,137 @@ describe.concurrent("bun test --cache and files that share what they read", () =
   );
 });
 
+// Isolated test files have a module registry each, but share the transpiled source of a module
+// (`IsolatedModuleCache`): only the first file that loads a module has it transpiled.
+describe.concurrent("bun test --cache and a module that an earlier test file of the process has loaded", () => {
+  // The scan follows none of these: the specifier is computed, and `import()` is not in the source.
+  const viaImport = (name: string) => `await new Function("p", "return import(p)")(join(dir, "src", "${name}"))`;
+  const viaRequire = (name: string) => `createRequire(import.meta.url)(["./src/", "${name}"].join(""))`;
+  const createRequire = `import { createRequire } from "node:module";`;
+  const wasm = (exported: string) =>
+    Buffer.from([
+      ...[0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00],
+      // One global, an immutable i32 that is 1, exported under a name of one letter.
+      ...[0x06, 0x06, 0x01, 0x7f, 0x00, 0x41, 0x01, 0x0b],
+      ...[0x07, 0x05, 0x01, 0x01, exported.charCodeAt(0), 0x03, 0x00],
+    ]);
+  const three = (body: string, imports = "") => ({
+    ...project,
+    "a.test.ts": testFile("a", body, imports),
+    "b.test.ts": testFile("b", body, imports),
+    "c.test.ts": testFile("c", body, imports),
+  });
+  const allMiss = (why: string) => ({
+    ...stored(["a", "b", "c"]),
+    misses: { "a.test.ts": why, "b.test.ts": why, "c.test.ts": why },
+  });
+
+  const loaders: [name: string, file: string, before: string | Buffer, after: string | Buffer, body: string][] = [
+    [
+      "import() of a TypeScript module",
+      "hidden.ts",
+      "export const h: number = 1;",
+      "export const h: number = 2;",
+      viaImport("hidden.ts"),
+    ],
+    [
+      "import() of a JavaScript module",
+      "hidden.mjs",
+      "export const h = 1;",
+      "export const h = 2;",
+      viaImport("hidden.mjs"),
+    ],
+    [
+      "import() of a module with a query",
+      "hidden.ts",
+      "export const h: number = 1;",
+      "export const h: number = 2;",
+      viaImport("hidden.ts?one"),
+    ],
+    [
+      "require() of a TypeScript module",
+      "hidden.ts",
+      "export const h: number = 1;",
+      "export const h: number = 2;",
+      viaRequire("hidden.ts"),
+    ],
+    [
+      "require() of a CommonJS module",
+      "hidden.cjs",
+      "module.exports = { h: 1 };",
+      "module.exports = { h: 2 };",
+      viaRequire("hidden.cjs"),
+    ],
+    ["require() of JSON", "hidden.json", `{ "h": 1 }`, `{ "h": 2 }`, viaRequire("hidden.json")],
+    ["import() of JSON", "hidden.json", `{ "h": 1 }`, `{ "h": 2 }`, viaImport("hidden.json")],
+    ["import() of TOML", "hidden.toml", "h = 1\n", "h = 2\n", viaImport("hidden.toml")],
+    ["require() of text", "hidden.txt", "one", "two", viaRequire("hidden.txt")],
+    ["import() of text", "hidden.txt", "one", "two", viaImport("hidden.txt")],
+    ["import() of a file that no loader reads", "hidden.bin", "one", "two", viaImport("hidden.bin")],
+    ["import() of WebAssembly", "hidden.wasm", wasm("a"), wasm("b"), viaImport("hidden.wasm")],
+  ];
+
+  test.each(loaders)("%s is an input of every test file that loads it", async (_, file, before, after, body) => {
+    using dir = tempDir("test-cache-inputs-loaded-before", {
+      ...three(body + ";", createRequire),
+      [`src/${file}`]: before,
+    });
+    const cwd = String(dir);
+    const args = ["--isolate"];
+    expect(outcome(await run(cwd, args))).toEqual(stored(["a", "b", "c"]));
+    expect(outcome(await run(cwd, args))).toEqual(hit("a.test.ts", "b.test.ts", "c.test.ts"));
+    writeFileSync(join(cwd, "src", file), after);
+    expect(outcome(await run(cwd, args))).toEqual(allMiss(`src/${file} changed`));
+  });
+
+  // Three files for two workers: two of them run in one process.
+  const modes = [[["--isolate"]], [["--parallel=2"]], [["--isolate=modules"]]];
+
+  test.each(modes)(
+    "a module that every test file loads with createRequire() fails every one of them %j",
+    async args => {
+      using dir = tempDir("test-cache-inputs-loaded-before-require", {
+        ...three(`expect(${viaRequire("hidden.ts")}.h).toBe(1);`, createRequire),
+        "src/hidden.ts": "export const h = 1;",
+      });
+      const cwd = String(dir);
+      expect(outcome(await run(cwd, args))).toEqual(stored(["a", "b", "c"]));
+      expect(outcome(await run(cwd, args))).toEqual(hit("a.test.ts", "b.test.ts", "c.test.ts"));
+      writeFileSync(join(cwd, "src/hidden.ts"), "export const h = 2;");
+      const broken = await run(cwd, args);
+      const why = "src/hidden.ts changed";
+      expect(outcome(broken)).toEqual({
+        ran: ["a", "b", "c"],
+        cached: [],
+        misses: { "a.test.ts": why, "b.test.ts": why, "c.test.ts": why },
+        unstored: { "a.test.ts": "it did not pass", "b.test.ts": "it did not pass", "c.test.ts": "it did not pass" },
+        skips: {},
+        exitCode: 1,
+      });
+    },
+  );
+
+  test.each(modes)(
+    "a module that the preload loads out of the scan's sight is an input of every test file %j",
+    async args => {
+      using dir = tempDir("test-cache-inputs-loaded-before-preload", {
+        ...three(`expect(globalThis.seed).toBeGreaterThan(0);`),
+        "setup.ts": `
+        import { createRequire } from "node:module";
+        globalThis.seed = createRequire(import.meta.url)(["./src/", "seed.ts"].join("")).seed;
+      `,
+        "src/seed.ts": "export const seed = 1;",
+        "bunfig.toml": `[test]\npreload = ["./setup.ts"]\n`,
+      });
+      const cwd = String(dir);
+      expect(outcome(await run(cwd, args))).toEqual(stored(["a", "b", "c"]));
+      expect(outcome(await run(cwd, args))).toEqual(hit("a.test.ts", "b.test.ts", "c.test.ts"));
+      writeFileSync(join(cwd, "src/seed.ts"), "export const seed = 2;");
+      expect(outcome(await run(cwd, args))).toEqual(allMiss("src/seed.ts changed"));
+    },
+  );
+});
+
 describe.concurrent("bun test --cache and [test] cacheInputs, cacheExclude", () => {
   test("cacheInputs: a glob, a directory, a file and a file that is not there are inputs of every test file", async () => {
     using dir = tempDir("test-cache-inputs-bunfig", {
@@ -943,7 +1075,7 @@ describe.concurrent("bun test --cache and the lists of what was read", () => {
     const hash = (text: string) => new Bun.CryptoHasher("sha256").update(text).digest("hex");
     expect(list.replace(/^key [0-9a-f]{64}$/m, "key <key>").replace(/dir:[0-9a-f]{64}/, "dir:<names>")).toBe(
       [
-        "bun-test-cache-inputs 1",
+        "bun-test-cache-inputs 2",
         "key <key>",
         "file t.test.ts",
         "input stat size:0 data/dir/a.txt",
@@ -970,7 +1102,8 @@ describe.concurrent("bun test --cache and the lists of what was read", () => {
     const path = join(cwd, ".test-cache", name);
     const damaged = [
       list.slice(0, -5),
-      list.replace("bun-test-cache-inputs 1", "bun-test-cache-inputs 2"),
+      // Format 1 had no module that an earlier test file of the process had loaded.
+      list.replace("bun-test-cache-inputs 2", "bun-test-cache-inputs 1"),
       list.replace(/^key ./m, "key z"),
       list.replace("input read", "input wrote"),
       list.replace(/ data\/input\.txt$/m, " data/input.txt extra"),

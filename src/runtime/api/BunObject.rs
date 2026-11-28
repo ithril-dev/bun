@@ -1568,6 +1568,19 @@ pub(crate) mod environment_variables {
         }
     }
 
+    /// `key` is the key of a module that a test file was given from the cache of sources that isolated test
+    /// files share (`IsolatedModuleCache`): the path that it was transpiled from, and its query.
+    #[unsafe(no_mangle)]
+    extern "C" fn Bun__TestInputs__recordModule(key: &bun_core::String) {
+        if !bun_sys::test_inputs::is_recording() {
+            return;
+        }
+        let key = key.to_utf8();
+        let path = bun_core::strings::split_once_char(key.slice(), b'?')
+            .map_or(key.slice(), |(path, _)| path);
+        bun_sys::test_inputs::module(path);
+    }
+
     /// `name` is what `bun:sqlite` was asked to open.
     ///
     /// # Safety

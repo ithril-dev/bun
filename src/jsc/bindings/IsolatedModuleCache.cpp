@@ -27,6 +27,7 @@ bool IsolatedModuleCache::canUse(JSC::VM&, void* bunVM, const BunString* typeAtt
 
 extern "C" uint64_t Bun__hashPluginContents(const EncodedSlice* contents, BunLoaderType loader);
 extern "C" bool Bun__VM__hasGlobalsOfVitest(void* bunVM);
+extern "C" void Bun__TestInputs__recordModule(const BunString* key);
 
 static uint64_t madeFromHash(JSC::VM& vm, const WTF::String& key, const CodeString* pluginContents)
 {
@@ -47,7 +48,15 @@ Zig::SourceProvider* IsolatedModuleCache::lookup(JSC::VM& vm, const WTF::String&
         return nullptr;
     ASSERT(it->value);
     auto* provider = static_cast<Zig::SourceProvider*>(it->value.get());
-    return provider->m_madeFromHash == madeFromHash(vm, key, pluginContents) ? provider : nullptr;
+    if (provider->m_madeFromHash != madeFromHash(vm, key, pluginContents))
+        return nullptr;
+    // `bun test --cache` records a module where it is transpiled, which a hit here skips: the file that
+    // gets this provider depends on the module as much as the file that it was transpiled for.
+    if (!pluginContents) {
+        BunString borrowedKey = Bun::toString(key);
+        Bun__TestInputs__recordModule(&borrowedKey);
+    }
+    return provider;
 }
 
 void IsolatedModuleCache::insert(JSC::VM& vm, const WTF::String& key, Zig::SourceProvider& provider, const CodeString* pluginContents)

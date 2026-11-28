@@ -59,7 +59,8 @@ const ENTRY_FORMAT: &[u8] = b"bun-test-cache-entry 3";
 /// What the first line of a result begins with, in every format.
 const ENTRY_FORMAT_NAME: &[u8] = b"bun-test-cache-entry ";
 /// The first line of the file that a file's key names: what the file read when it last passed.
-const RECORD_FORMAT: &[u8] = b"bun-test-cache-inputs 1";
+/// A list of format 1 lacks the modules that an earlier test file of the process had loaded: not to be trusted.
+const RECORD_FORMAT: &[u8] = b"bun-test-cache-inputs 2";
 /// Hashed first in the key of a result.
 const RESULT_KEY_FORMAT: &[u8] = b"bun-test-cache result 1";
 /// A file that was modified this long before a test file began to run, or later, may have been written while it
