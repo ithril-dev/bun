@@ -356,7 +356,29 @@ cache = true
 cacheEnv = ["DATABASE_URL", "FEATURE_*"]
 ```
 
-A variable that isn't listed is not tracked: changing it does not make a cached file run again.
+A variable that a test, or a module it loads, reads through `process.env`, `Bun.env` or `import.meta.env` is tracked without being listed. List the ones that are read some other way: by Bun's own clients (`Bun.sql`, `Bun.redis`, `Bun.s3`, the proxy variables of `fetch`), by a child process, or by a native addon.
+
+#### cacheInputs
+
+Files that every cached result depends on, although no test imports or reads them: migrations that a setup step applies to the test database, a schema that code is generated from, fixtures loaded by another process. Each entry is a file, a directory (every file in it, at any depth) or a glob, relative to the directory `bun test` runs in:
+
+```toml title="bunfig.toml" icon="settings"
+[test]
+cache = true
+cacheInputs = ["drizzle/**/*.sql", "fixtures", "schema.prisma"]
+```
+
+When one of these files changes, appears or is removed, every test file runs again. `node_modules` and `.git` are not searched.
+
+#### cacheExclude
+
+Globs of test files that are never cached, relative to the directory `bun test` runs in. Use it for tests whose result depends on something the cache can't see, such as a remote service:
+
+```toml title="bunfig.toml" icon="settings"
+[test]
+cache = true
+cacheExclude = ["**/*.integration.test.ts", "e2e/**"]
+```
 
 #### clearMocks, mockReset, restoreMocks, unstubEnvs, unstubGlobals
 

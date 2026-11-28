@@ -372,8 +372,8 @@ However, this means:
 ### Caching test results
 
 <Note>
-  Experimental. The cache doesn't yet track everything a test can depend on. Read the limits below before you rely on
-  it.
+  Experimental. The cache tracks the files and the environment variables that a test reads, but not everything a test
+  can depend on. Read the limits below before you rely on it.
 </Note>
 
 With `--cache`, Bun skips a test file that passed in an earlier run if nothing it depends on has changed since, the way `go test` does for packages:
@@ -409,9 +409,24 @@ A stored result is used when all of these are the same as in the run that stored
 - preload scripts (`--preload`, `[test] preload`) and what they import
 - the `.env` files Bun loads (`.env`, `.env.test`, `.env.local` and the others), and the files of `--env-file`
 - the environment variables `NODE_ENV`, `TZ`, `CI`, `LANG`, `LC_*`, `FORCE_COLOR`, `NO_COLOR`, `NODE_*` and `BUN_*`, plus the ones you list in [`cacheEnv`](/test/configuration#cacheenv)
+- the files you list in [`cacheInputs`](/test/configuration#cacheinputs)
+- what the file read while it ran (see below)
 - the file's snapshot file, `__snapshots__/<file>.snap`
 - the Bun version and platform
 - the flags that change how tests run, such as `-t`, `--timeout`, `--todo`, `--only`, `--isolate`, `--seed`, `--retry`, `--preload` and `--define`
+
+#### What a test reads while it runs
+
+While a test file runs, Bun records what it reads, and stores the list with the result. Before a stored result is used, everything on the list is looked at again:
+
+- **Files.** A file that the test opens or reads is on the list with a hash of its contents; one that it only asks about (`fs.existsSync`, `fs.statSync`, `fs.accessSync`) with whether it is there, what it is and its size; a directory that it lists with the names in it, so a file that is added or removed counts. A file that the test looked for and that was **not there** is on the list too: creating it runs the test again. This covers `node:fs` (sync, callback and promises, streams, `fs.glob`), `Bun.file()`, `Bun.Glob`, `Bun.mmap()`, `fetch()` of a `file:` URL, databases opened with `bun:sqlite` and `node:sqlite`, and modules loaded in ways the import graph doesn't show (`createRequire()`, a `Worker`).
+- **Environment variables.** Each variable that is looked up through `process.env`, `Bun.env` or `import.meta.env`, by the test or by a module it loads, with a hash of its value (the value itself is not written to the cache). A variable that is not set is different from an empty one. A test that lists the variables (`Object.keys(process.env)`, `{ ...process.env }`, `JSON.stringify(Bun.env)`) depends on all of them.
+
+Only files inside the project root count. Files in `node_modules` (the lockfile stands for them), in the cache directory, and anywhere outside the project are ignored, as `go test` ignores files outside the module.
+
+A file that was modified while the test file ran, or in the tenth of a second before it started, can't be told apart from a file the test wrote itself, so that run's result isn't stored (the next run's is). A test that writes a file in the project and reads it back is therefore never cached. Have it write to a temporary directory instead. `fs.createWriteStream(path)` and `Bun.file(path).writer()` count as reading `path`, so a test that uses them on a file in the project isn't cached either; `fs.writeFile` and `Bun.write(path, data)` don't.
+
+Without `--isolate`, test files share one global object and one module registry: a module that reads a file when it is first imported reads it once, for whichever test file runs first. So in a run without `--isolate`, each test file is taken to have read everything that the files before it in the same process have read. This is always safe, but a change to a fixture runs the file that reads it and every file after it. With `--isolate` or `--parallel`, each file has only what it read itself.
 
 **Never cached.** Bun runs these files every time, because it can't tell what they load:
 
@@ -419,21 +434,26 @@ A stored result is used when all of these are the same as in the run that stored
 - a file that imports a package from `node_modules` in a project with no lockfile
 - a file that calls `toMatchFileSnapshot()`, and a file that uses `describe.shuffle` unless you pass `--seed`
 - every file, if a preload script is one of the above
+- a file that starts a child process (`Bun.spawn`, `node:child_process`), runs a shell command (`` Bun.$`...` ``) or calls `Bun.build()`: what those read can't be recorded. The same goes, on macOS, for `fs.cp()` of a directory when it is cloned in one step. Without `--isolate`, the files that run after such a file in the same process aren't stored either
+- a file that reads more than 10,000 files and variables
+- the files that match a glob in [`cacheExclude`](/test/configuration#cacheexclude)
 
 A run that writes a snapshot (a new `toMatchSnapshot()` or `toMatchInlineSnapshot()`) isn't stored. The next run is.
 
-**Not tracked yet.** A change to any of these does not make a cached file run again. Run without `--cache`, or pass `--no-cache`, after changing one:
+**Not tracked.** A change to any of these does not make a cached file run again. Run with `--no-cache` after changing one, list the files in `cacheInputs`, or keep the test files out with `cacheExclude`:
 
-- files a test reads at runtime (`fs.readFileSync`, `Bun.file`, fixtures)
-- environment variables that aren't in the list above or in `cacheEnv`
+- the network: `fetch`, sockets, and what a database server, a Redis or an S3 bucket holds. A test that talks to a local `Bun.serve()` or to a database is cached like any other (`go test` does the same). If a setup step outside the tests applies migrations or seeds data, list those files in `cacheInputs`
+- the clock and randomness: `Date.now()`, `Math.random()`, `crypto.randomUUID()`
+- environment variables that Bun's own clients read without going through `process.env`: the connection variables of `Bun.sql` and `Bun.redis`, the credentials of `Bun.s3`, the proxy variables of `fetch`. List them in `cacheEnv`
+- files read by native code that isn't Bun's: N-API addons, `bun:ffi`
+- files outside the project root, and a `package.json` or `tsconfig.json` in a directory above it
 - the contents of `node_modules` when the lockfile hasn't changed (a package edited or patched by hand)
-- a `package.json` or `tsconfig.json` in a directory above the project root
-- modules loaded in ways the list above doesn't name: `import.meta.resolve()`, `Bun.resolveSync()`, `createRequire()`, `mock.module()` with a computed name, plugins
-- anything outside the project: the network, databases, the clock, child processes
+- what `import.meta.resolve()` and `Bun.resolveSync()` find, `mock.module()` with a computed name, and plugins
+- the modification time of a file: a test that asserts on `mtime` sees the same contents and size
 
-To see why a file ran, set `BUN_DEBUG_TEST_CACHE=1`. Bun then prints a line per file to stderr: `cache hit`, `cache miss <file> (no entry)`, `cache skip <file> (<why it can't be cached>)`, `cache store`, or `cache nostore <file> (<why its result wasn't stored>)`.
+To see why a file ran, set `BUN_DEBUG_TEST_CACHE=1`. Bun then prints a line per file to stderr: `cache hit`, `cache miss <file> (<why>)`, `cache skip <file> (<why it can't be cached>)`, `cache store`, or `cache nostore <file> (<why its result wasn't stored>)`. A miss names the first input that changed: `cache miss api.test.ts (fixtures/users.json changed)`, `(env API_URL changed)`, `(the environment changed)`; `(no entry)` means that the file, something it imports or a flag changed, or that it has never passed. A result that wasn't stored says why: `(it spawned a child process)`, `(out/report.json was modified while it ran, or just before)`.
 
-Without `--isolate`, test files share one global object. If one file relies on state that another leaves behind, skipping the other can change its result.
+Without `--isolate`, test files share one global object. If one file relies on state that another leaves behind, skipping the other can change its result. `--isolate` and `--parallel` also give the cache the most to reuse, because each file then depends only on what it read itself.
 
 The cache is not used, and the run behaves as if `--cache` wasn't given, with `--coverage`, `--update-snapshots`, `--rerun-each`, `--randomize` without `--seed`, `--hot`, `--aot`, `--inspect` and the profiler flags.
 
@@ -442,7 +462,7 @@ The cache is not used, and the run behaves as if `--cache` wasn't given, with `-
 - `--parallel`: a cached file is never sent to a worker. If every file is cached, no worker is started.
 - `--shard`: the shard is chosen first, from all the test files, and the cache is used within it. A shard has the same files whether they are cached or not.
 - `--changed`: git chooses the files, and the cache then skips the ones among them that have passed since they last changed.
-- `--watch`: after a change, only the files that depend on what changed run again. Bun also watches the lockfile, `bunfig.toml`, the `.env` files, the `package.json` and `tsconfig.json` files and the snapshot files that the results depend on. A file that doesn't exist yet (a new `.env.local`, say) is noticed on the next run, not by the watcher.
+- `--watch`: after a change, only the files that depend on what changed run again. Bun also watches the lockfile, `bunfig.toml`, the `.env` files, the `package.json` and `tsconfig.json` files and the snapshot files that the results depend on, the files of `cacheInputs`, and the files that the tests read while they ran. A file that doesn't exist yet (a new `.env.local`, say) or a file added to a directory that a test lists is noticed on the next run, not by the watcher.
 - `--reporter=junit`: the report has the tests of a cached file as they were when the file ran, with their original durations, and the file's `<testsuite>` has `<property name="bun.cached" value="true" />`. A result stored by a run without the JUnit reporter has no line numbers, so the file runs once more the first time a report is asked for.
 - `--dots` and `--only-failures` print nothing for a cached file.
 

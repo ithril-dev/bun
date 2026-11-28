@@ -1,6 +1,6 @@
 # `bun test --cache`: Go-style test result cache
 
-Status: phases 1 to 4 implemented (flags, cache dir, scan, key computation; clean passes are stored and replayed, with and without `--parallel`, under `--watch`, `--shard` and `--changed`, and into JUnit reports; the key covers every input that can be known before a file runs, and a file whose inputs cannot all be named is never cached; unused entries are trimmed and `bun test --clear-cache` removes them all). Phase 5 is not: what a test reads at run time (files, env vars outside the list) is not tracked (§7). Branch `test-cache`.
+Status: all five phases are implemented. Flags, cache directory, scan and keys (1); clean passes stored and replayed (2); the key covers every input that can be known before a file runs, and a file whose inputs cannot all be named is never cached (3); `--parallel`, `--watch`, `--shard`, `--changed`, JUnit, trim and `bun test --clear-cache` (4); what a test file reads while it runs (files, directory listings, environment variables) is recorded, stored with the result and checked before the result is used, Go's `testlog` model (5, §7). Formats: key `v4`, directory `v3/`, entry format 3, input list format 1. What is still not an input is in §9 (R10) and in the user docs. Linux only was run; Windows and macOS compile (`rust:check-all`) and are untested. Branch `test-cache`.
 
 Code references were last checked against the tree at the merge with upstream main `6d8b00cba6` (Rust nightly 2026-11-14, `bun_test_schedule`, the rewritten `--parallel` coordinator).
 
@@ -73,11 +73,13 @@ skip and todo: a file with `test.skip` / `test.todo` tests is still cached when 
 | `bun test --no-cache` | Turn it off, even if bunfig turns it on. Wins over everything. |
 | `[test] cache = true` | Turn it on from bunfig. Applies only if neither flag was given. |
 | `BUN_TEST_CACHE_DIR=<dir>` | Cache root. `""` or `0` turns caching off, the same convention as `BUN_RUNTIME_TRANSPILER_CACHE_PATH`. |
-| `[test] cacheEnv = ["DATABASE_URL", "FEATURE_*"]` | Extra env vars that join the key, by name or glob (`bun_glob`), on top of the built-in list (§4.5). |
-| `BUN_DEBUG_TEST_CACHE=1` (testing/debugging hook, all builds) | With caching on, print to stderr `cache dir <dir>`, one `cache key <relative path> <hex or ->` line per test file, and why each file did what it did: `cache skip <path> (<why it has no key>)`, `cache hit <path>`, `cache miss <path> (no entry \| the entry is not valid \| the run would count too many tests)`, `cache store <path>`, `cache nostore <path> (<why>)`; `cache trim <entries removed>` when the run trimmed (§5.4); or, when a flag bypasses the cache (§6), only `cache bypass <flag>`. Nothing is printed when caching is off, and normal output is unchanged. |
+| `[test] cacheEnv = ["DATABASE_URL", "FEATURE_*"]` | Extra env vars that join the key, by name or glob (`bun_glob`), on top of the built-in list (§4.5). Since phase 5 only needed for variables that are not read through `process.env`. |
+| `[test] cacheInputs = ["drizzle/**/*.sql", "fixtures"]` | Files, directories or globs, relative to the working directory, whose contents are in the key of every test file (§7, phase 5). |
+| `[test] cacheExclude = ["**/*.integration.test.ts"]` | Globs of test files that always run and are never stored. |
+| `BUN_DEBUG_TEST_CACHE=1` (testing/debugging hook, all builds) | With caching on, print to stderr `cache dir <dir>`, one `cache key <relative path> <hex or ->` line per test file, and why each file did what it did: `cache skip <path> (<why it has no key>)`, `cache hit <path>`, `cache miss <path> (no entry \| <input> changed \| env <NAME> changed \| the environment changed \| the list of what it read is not valid \| the entry is not valid \| the run would count too many tests)`, `cache store <path>`, `cache nostore <path> (<why>)`; `cache trim <entries removed>` when the run trimmed (§5.4); or, when a flag bypasses the cache (§6), only `cache bypass <flag>`. Nothing is printed when caching is off, and normal output is unchanged. |
 | `bun test --clear-cache` | Remove every stored result and exit 0 without running a test, like `go clean -testcache` and Jest's `--clearCache`. Works with or without `--cache`. Prints `Removed N cached test results from <dir>`. |
 
-`TestOptions` has `cache: Option<bool>` (CLI sets `Some`, bunfig fills only `None`), `cache_env: Vec<Box<[u8]>>`, `clear_cache` and `test_worker_records`. A `--parallel` worker ignores `cache`: only the coordinator touches the cache. The coordinator starts its workers with the internal flag `--test-worker-records` when it has a cache, so that every `TestDone` frame carries the structured result of the test (§5.2).
+`TestOptions` has `cache: Option<bool>` (CLI sets `Some`, bunfig fills only `None`), `cache_env`, `cache_inputs`, `cache_exclude`, `clear_cache`, `test_worker_records` and `test_worker_inputs`. A `--parallel` worker ignores `cache`: only the coordinator touches the cache. The coordinator starts its workers with the internal flags `--test-worker-records` and `--test-worker-inputs <project root>` when it has a cache, so that every `TestDone` frame carries the structured result of the test (§5.2) and every `FileDone` what the file read (§7, phase 5).
 
 Output on a hit, default reporter (decided: Go style, one line per file, no per-test lines and no replay of console output):
 
@@ -108,7 +110,7 @@ With more than 20 passes the summary repeats the lines of skipped/todo tests ("N
 Each input is hashed with SHA-256 (`bun_sha_hmac::sha::SHA256`; collision resistance matters because a false hit hides a failure, and the cache is meant to be shareable between machines; xxhash64/wyhash are fine for in-memory memoization only). Every field is length-prefixed, so two different input lists cannot produce the same byte stream.
 
 ```
-global_key = H("bun-test-cache v3"
+global_key = H("bun-test-cache v4"
                , bun version + GIT_SHA
                , os, arch
                , self-exe size + mtime                       [debug builds only]
@@ -118,6 +120,7 @@ global_key = H("bun-test-cache v3"
                , --tsconfig-override: [(relpath, H or "absent")] of the file and its `extends` chain, end
                , per preload: its dependency record (below), or a marker if it is a file in node_modules, end
                , .env files: (name, H or "absent") for the 8 default names, then for each --env-file, end
+               , cacheInputs: sorted [(relpath, H or "absent")] of the files that the patterns name, end
                , sorted [(name, value)] of the tracked env vars (§4.5), end)
 
 dependency record of an entry point =
@@ -130,7 +133,7 @@ file_key   = H(global_key
                , H(__snapshots__/<file>.snap) or "absent")
 ```
 
-`"absent"` is a marker no hash can equal, so a file that appears or disappears changes the key. Changing the layout means bumping `KEY_FORMAT` (`v1` → `v2` in phase 3, → `v3` in phase 4 for the project-root bound of §4.6); old entries are simply never looked up again, and the trim removes them.
+`"absent"` is a marker no hash can equal, so a file that appears or disappears changes the key. Changing the layout means bumping `KEY_FORMAT` (`v1` → `v2` in phase 3, → `v3` in phase 4 for the project-root bound of §4.6, → `v4` in phase 5 for `cacheInputs`); old entries are simply never looked up again, and the trim removes them.
 
 Paths are relative to the project root (`FileSystem::top_level_dir`) and written with `/`. **No absolute path enters the key** (decided), so the same project checked out elsewhere, or on another machine with the same Bun build, produces the same keys and can share a cache. A dependency outside the root appears as `../…`. Where `--config` points is not hashed, only what the file says.
 
@@ -148,7 +151,7 @@ The closure is computed on the owned graph of `ModuleGraphScan`, forward along `
 
 The whole run is uncacheable when a preload is not found, the scan fails, or there is no cache directory.
 
-Not detected (phase 5, run-time module tracking): `import.meta.resolve()`, `Bun.resolveSync()`, `createRequire()(x)`, `require` passed around as a value, `mock.module(x)` with a computed name, plugins.
+Not detected by the scan: `import.meta.resolve()`, `Bun.resolveSync()`, `createRequire()(x)`, `require` passed around as a value, `mock.module(x)` with a computed name, plugins. Since phase 5 a module that is *loaded* in one of these ways is recorded when it is loaded and is an input of the file (§7); what `resolve` alone finds is not. The files that the scan flags stay uncacheable: making them cacheable through the run-time record is possible now, and was not done.
 
 ### 4.5 Environment (decided in phase 3)
 
@@ -158,7 +161,7 @@ Hashing every variable would make the cache useless across shells and CI jobs; h
 - **User list:** `[test] cacheEnv`, names or globs.
 - **Values come from the loader's map** (`vm.transpiler.env`), i.e. the process environment after the `.env` files were applied, so a tracked variable set in `.env` counts with its effective value. A variable that is unset differs from one set to `""`.
 - **`.env` files:** all eight names Bun can auto-load (`.env`, `.env.local`, `.env.{development,production,test}`, `.env.{…}.local`) are hashed, present or absent, whatever `NODE_ENV` is, plus every `--env-file` (`Loader::custom_file_names`). This is a superset of what one run loads: a file that appears is seen without re-deriving the loader's rules, at the price of a miss when an unused `.env.production` changes. A variable defined in a `.env` file is therefore tracked through the file even if its name is not in the list.
-- **Not tracked until phase 5:** a variable that tests read but that is neither in the built-in list nor in `cacheEnv` nor defined in a `.env` file. The user docs say so.
+- **Since phase 5** a variable that a test, or a module it loads, looks up through `process.env`, `Bun.env` or `import.meta.env` is an input of that file without being listed (§7). `cacheEnv` remains for variables that are read some other way: by Bun's native clients (`Bun.sql`, `Bun.redis`, `Bun.s3`, the proxy variables of `fetch`), which read the loader's map directly, by a child process, or by an addon.
 
 ### 4.6 Configuration files
 
@@ -196,7 +199,7 @@ What a test file depends on is useful beyond the result cache, so it is kept apa
 - **Result key**: `H(global_key, dependency record, snapshot file)`, computed by `TestCache::file_key`.
 - **Result entry** (phase 2): counts and, later, per-test records, stored under the result key.
 
-When records are persisted (phase 5 needs that for the two-level lookup anyway), they are stored per test file independently of the result entries, e.g. `<root>/deps/<H(relative test path)>`. The same record can then answer "which test files does this changed file affect" without a scan, which is what upstream wants for `--changed` (issue #49342) and `--since-last-run` (issue #48254): compare the recorded hashes with the tree and run the files whose record no longer matches. See §10.
+Since phase 5 the run-time half is persisted: the list of what the file read, stored under the file's key (§5.2, §7). It is a text file that names the test file and has one `input <kind> <state> <name>` line per thing read, so a reader needs nothing of the result cache to use it. The static half is not written (the scan recomputes it each run; §7 says why). §10 says what `--changed` (issue #49342) and `--since-last-run` (issue #48254) would need on top.
 
 ## 5. Storage
 
@@ -213,20 +216,37 @@ The cache is user-global and shared by worktrees, like `GOCACHE`. Keys hold no a
 ```
 <root>/
   README                     # what the directory is; written once, never overwritten
-  v2/
+  v3/
     trim.txt                 # unix seconds of the last trim
-    <hh>/<file_key_hex>      # one entry per (file, key); hh = first 2 hex chars
-  v1/                        # entries of the phase 2-3 format: never read, removed by the trim
-  deps/<hex>                 # dependency records (§4.4), phase 5
+    <hh>/<file_key_hex>      # what the file read when it last passed (the list); hh = first 2 hex chars
+    <hh>/<result_key_hex>    # one result per (file key, state of what the list names)
+  v1/, v2/                   # files of earlier formats: never read, removed by the trim
 ```
+
+A list (`encode_record` / `decode_record`):
+
+```
+bun-test-cache-inputs 1
+key <file_key_hex>
+file src/a.test.ts
+input stat size:120 fixtures/a.json
+input stat absent fixtures/optional.json
+input read dir:<sha256 of the names> fixtures
+input read file:<sha256> fixtures/users.json
+input env set:<sha256 of the value> API_URL
+input env unset FEATURE_X
+end
+```
+
+`input <kind> <state> <name>`, sorted, the name written like a test name (`%XX`). A list that does not decode (another first line, another key, an unknown kind, more than 10,000 inputs, no `end`) is a miss and is written again. `result_key = H("bun-test-cache result 1", file_key, [(kind, name, state as it is now)])` (§7, phase 5).
 
 `README` and the directories are made by the first store. The temp file is `<entry>.<random>-<ns>.tmp` beside the entry.
 
-An entry is text, one `name value` line each, so it can be read in an editor (`TestCache::Entry::encode` / `decode`):
+An entry (a result) is text, one `name value` line each, so it can be read in an editor (`TestCache::Entry::encode` / `decode`):
 
 ```
-bun-test-cache-entry 2
-key <file_key_hex>
+bun-test-cache-entry 3
+key <result_key_hex>
 file src/a.test.ts
 pass 2
 skip 1
@@ -245,7 +265,7 @@ end
 - `key` must equal the key being looked up, `pass` / `skip` / `todo` / `expectations` / `filtered` (`Summary::skipped_because_label`) must each appear exactly once and be a `u32`, their sum must not exceed `u32::MAX / 2` (`MAX_COUNTS`), and the last line must be `end` followed by a newline. Anything else is a miss, and the file's next clean run overwrites the entry. `replay_hits` also stops replaying (miss) once the hits of the run add up to more than `MAX_COUNTS`, so no entry or set of entries on disk can overflow the `u32` sums of the summary; a file whose own counts exceed it is not stored.
 - `test <ending> <assertions> <elapsed_ns> <line> <name>` and then `<line> <name>` for each named `describe` block around it, outermost first: one line per test, in the order in which the tests ended (`TestCache::TestRecord`, made from the `TestCaseReport` that JUnit gets). `<ending>` is `pass`, `skip`, `todo` or `filtered`. In a name a space, `%` and every byte that is not printable ASCII-or-above is `%XX`, and an empty name is a lone `%`. There must be exactly as many tests of each ending as the counts say, after the counts; otherwise the entry is a miss. A file with a test that ended any other way, or with a recorded failure, is not stored.
 - `lines 1`: the run that stored the entry wrote a JUnit report, so `<line>` is the source line of the test or block. Otherwise lines are 0: Bun only looks them up (`capture_test_line_number`, one stack walk per `test()` call) when a JUnit reporter is on, and the cache does not turn that on. A run that writes a JUnit report treats an entry with `lines 0` as a miss, runs the file and stores it again with lines; such an entry then serves runs with and without a report.
-- `file` (project-relative, for debugging) and `elapsed_ns` (duration of the run that stored it; the `time` of the file's suite in JUnit) are not needed for a hit. Unknown names are ignored, so later phases can add lines (runtime inputs) without a new format.
+- `file` (project-relative, for debugging) and `elapsed_ns` (duration of the run that stored it; the `time` of the file's suite in JUnit) are not needed for a hit. Unknown names are ignored. The format went from 2 to 3 in phase 5 although the lines are the same: `key` is now the key of the result, and an entry of format 2 was stored without knowing what the file read.
 
 ### 5.3 Concurrency and atomicity
 
@@ -268,8 +288,8 @@ end
 | --- | --- |
 | `--changed` | Runs first and narrows the file set. The cache then applies to what is left, with a scan of its own (§4.2). |
 | `--shard` | **Shard first, then look up** (decided): `exec` selects the shard from all discovered files before `Cache::begin`, so what a shard holds never depends on what is cached and CI shards do not shift. Keys do not depend on the shard, so entries are reused when the shard layout changes. The cost: a shard whose files are all cached does nothing while another is busy; rebalancing by cache state would need every shard to see the same cache, which CI machines do not. |
-| `--parallel` | `exec` calls `replay_hits` before `run_as_coordinator`, which gets only the misses, so `make_schedule` and `k = min(parallel, misses)` need no change; if nothing misses no worker is spawned, and one miss runs in the coordinator's own process as upstream does for one file. `Coordinator::on_file_done` stores through `Cache::store_from_worker` from what the `FileDone` frame says: the nine `Summary` deltas (with `retried` and `shuffled`), `unhandled`, `elapsed_ns`, and a new trailing `u32` of snapshot use (`SnapshotUse::unstorable_since`: bit 0 `toMatchFileSnapshot()` read a file, bit 1 a snapshot was written), plus the test records of the file's `TestDone` frames. A file whose worker died or that was aborted never reaches `on_file_done`. `--parallel` implies `--isolate`, which is in the key: entries are shared with serial `--isolate` runs, not with plain serial ones. |
-| `--watch` | Each restart is a normal cached run, so after an edit only the files that depend on it run. A file that is not run is not loaded, so after the run `exec` adds `Cache::inputs()` to the watcher: every module of the scan and every file that a key hashed or looked for (configuration files, lockfiles, bunfig, `.env` files, `.snap` files). A file that does not exist cannot be watched, so one that *appears* is seen by the next run, not by the watcher. `--hot` **bypasses**: it reloads modules inside the process and no test file starts over. |
+| `--parallel` | `exec` calls `replay_hits` before `run_as_coordinator`, which gets only the misses, so `make_schedule` and `k = min(parallel, misses)` need no change; if nothing misses no worker is spawned, and one miss runs in the coordinator's own process as upstream does for one file. `Coordinator::on_file_done` stores through `Cache::store_from_worker` from what the `FileDone` frame says: the nine `Summary` deltas (with `retried` and `shuffled`), `unhandled`, `elapsed_ns`, a trailing `u32` of snapshot use (`SnapshotUse::unstorable_since`: bit 0 `toMatchFileSnapshot()` read a file, bit 1 a snapshot was written), a trailing string with what the file read (`RuntimeInputs::encode`, phase 5), plus the test records of the file's `TestDone` frames. A file whose worker died or that was aborted never reaches `on_file_done`. `--parallel` implies `--isolate`, which is in the key: entries are shared with serial `--isolate` runs, not with plain serial ones. |
+| `--watch` | Each restart is a normal cached run, so after an edit only the files that depend on it run. A file that is not run is not loaded, so after the run `exec` adds `Cache::inputs()` to the watcher: every module of the scan, every file that a key hashed or looked for (configuration files, lockfiles, bunfig, `.env` files, `.snap` files, the files of `cacheInputs`), and since phase 5 every path on the list of a file that was looked up or stored, so an edit to a fixture runs the files that read it. A file that does not exist cannot be watched, so one that *appears* is seen by the next run, not by the watcher. `--hot` **bypasses**: it reloads modules inside the process and no test file starts over. |
 | `--coverage` | **Bypass** both lookup and store; a cached file has no coverage data. Storing coverage reports is future work (Go does store them). |
 | `-u` / `--update-snapshots` | **Bypass** both lookup and store. Snapshot files change during the run, so the key computed earlier is stale. |
 | `-t` / `--test-name-pattern` | Part of the key (via `execution_flags`). A file in which no test ran (`pass+skip+todo == 0`: all filtered out by the label, or no test at all) is not stored, so "no tests matched" is never replayed. The `filtered out` count of a stored file is replayed. |
@@ -351,25 +371,192 @@ So the scan and the hashing of 2,001 sources cost roughly 0.5 s in a debug build
 - Tests (`test/cli/test/test-cache.test.ts`): `--parallel` cold / warm / two misses and a hit, entries shared with serial `--isolate`, `--isolate`, `--isolate=modules`, `--parallel=3 --bail=1`, a failing file, a worker that exits mid-file, `--bail` after cached files, snapshot / file snapshot / retry / drawn seed in a worker; four processes on one cache directory; shard membership cold, warm and partly warm; `--changed` with hits and with `--parallel`; `--watch` with an edit to a module (twice, the second time with every file cached before it) and to `tsconfig.json`; JUnit nested, flat and with `--parallel` (same document as the run that stored, modulo times and the property), an entry without lines; the skipped/todo lists with and without workers, `--dots`; a project at two depths under a parent with configuration files, with and without a lockfile; README, trim (interval, age, temp files, `v1/`, foreign files), touch on hit, `--clear-cache`; five more kinds of corrupt entry.
 - Not done: no dots for cached files under `--dots` (decided, §3). A JUnit run cannot use entries stored without one (§5.2). The watcher does not see a file that appears. Windows is untested: `--watch` tests are skipped there as upstream's are, and `utimens` / `rmdir` on the cache directory have not run on it. The overhead table above was not measured again; per hit there is now one `stat`, and per test one `TestCaseReport` plus a line in the entry.
 
-### Phase 5: runtime input tracking (Go `testlog`)
+### Phase 5: runtime input tracking (Go `testlog`) — done
 
-- While a file runs (cache on, miss), record:
-  - files opened or read, their stat results and directory listings: `node:fs` (`NodeFS::open`, `read_file`, `stat`, `exists`, `readdir` in `src/runtime/node/node_fs.rs`), `Bun.file` reads (`Blob::do_read_file*` in `src/runtime/webcore/Blob.rs`), `Bun.Glob` scans, and modules loaded at runtime that are not in the static closure (`transpile_source_code_inner` in `src/runtime/jsc_hooks.rs`, async path `src/jsc/RuntimeTranspilerStore.rs`);
-  - env vars read: `process.env` / `Bun.env` (`src/jsc/bindings/JSEnvironmentVariableMap.cpp` `createEnvironmentVariablesMap`, which today copies values into plain properties, so lookups would need an exotic object or per-key accessors while tracking is on);
-  - files outside the project or under `/dev`, `/proc`, and the temp dir: ignored, or the file is marked uncacheable (as Go does with paths it cannot hash).
-- Tests that spawn a non-Bun child process cannot be tracked: mark the file "always run" (as upstream issue #49342 proposes) rather than only documenting it.
-- What phase 4 left for this, in the code:
-  - **One place for the store decision.** `Cache::store(test_file, Outcome)` has every rule. A new "do not store" reason (spawned a non-Bun child, read a path that cannot be hashed) is one more field of `Outcome` and one more row of `reasons`. The serial path fills `Outcome` in `Cache::after_file` from process state; under `--parallel` the state is in the worker, so it has to travel: either as more bits of the trailing `u32` of `FileDone` (today `SnapshotUse::READ_A_FILE | WROTE`; 30 bits are free and the reader gives 0 for a frame that lacks the field), or, for the list of runtime inputs itself, as a new string field at the end of `FileDone` or a new frame kind sent ahead of it, like `RefusedChange`. `Frame::str` truncates above 64 MB; a truncated input list must make the file unstorable, not cached with fewer inputs.
-  - **Workers do not know about the cache** except through `--test-worker-records`. Tracking has to be switched on in workers the same way: a second internal flag (or widen this one), set by `build_worker_argv(ctx, stores_results)`. `reporter.cache` is `None` in a worker, so worker-side tracking code cannot hang off `Cache`.
-  - **The entry can take new lines without a format bump** (`input <kind> <path> <hash>`), but the two-level lookup changes what a hit *is*: `Cache::lookup` must re-hash the listed inputs before `replay_hits` counts the file. `Inputs::file` already caches one hash per path per run and can be kept alive for that (today `Cache::begin` drops `Inputs` after taking its paths for the watcher).
-  - **`fd 3` is writable from test code**, so everything in `FileDone` / `TestDone` can be forged by a test. That was already true of the counts; with runtime inputs it also means a test can hide an input. Not a new trust boundary (the test could also just not read the file), but the entry must never be *more* trusted than the frames.
-  - **Trim and clear only know entries** (`sweep`: `v<digits>/<hh>/<64 hex>`). Whatever phase 5 adds to the directory (`deps/`) needs its own rule there, or it is never removed.
-  - **`--watch`** takes its list from `Cache::inputs()`. Runtime inputs of cached files have to be added there, or an edit to a fixture that only a cached file reads will not start a run.
-  - **`--isolate` is implied by `--parallel`** and is in the key. If run-time tracking uses per-file state in the VM (an exotic `process.env`, a read log), check that it is reset where the worker swaps globals (`run_files` in `parallel/runner.rs`) and in `run_all_tests`.
-- The recorded inputs extend the file's dependency record (§4.4), stored on disk per test file.
-- Two-level key, as in Go: the entry stored at `file_key` holds the list of runtime inputs plus `H(file_key, current values of those inputs)`. On lookup, re-stat or re-hash each listed input, recompute, and compare. If they differ, it is a miss.
-- Spawning subprocesses, network use, and `Bun.plugin` calls from preloads: documented as not tracked (Go doesn't track network either). Optionally mark a file that called `Bun.spawn` uncacheable.
-- Tests: a fixture read with `fs.readFileSync` is edited and the file misses. A `process.env.FOO` read: changing `FOO` misses, changing an unrelated var hits. A computed `import()` of a local file (now cacheable): editing that file misses.
+What a test file reads while it runs is recorded, stored with the result, and looked at again before the result is used. Formats: key `v4`, directory `v3/`, entry format 3, input list format 1 (§5.2).
+
+#### The recorder (`src/sys/test_inputs.rs`)
+
+One process-wide recorder in `bun_sys`, the lowest crate that every hook can reach (`bun_glob` and `bun_jsc` are below `bun_runtime`). It holds, behind one `bun_core::Mutex`: the paths that were read (absolute, normalized, each with `Kind::Stat` or `Kind::Read`), the modules that the module loader read, the names of the environment variables that were looked up, "the variables were listed", and bits for what cannot be followed (`untracked::SPAWN | SHELL | BUILD | COPY | TOO_MANY`).
+
+- **Off by default.** Every hook is `if RECORDING.load(Relaxed) { cold_function() }`: one load of a static `AtomicBool` and a branch that is never taken, next to a system call or a module load. Nothing else was added to a path that runs without `--cache` (measured, §7 "Measured").
+- **Scope, applied when a path is recorded:** only paths below the project root (`Inputs::project_root`: the directory of the lockfile, else the working directory), with no `node_modules` component, and not below the cache directory or the temporary directory when those are inside the project. This is Go's rule ("do not recheck files outside the module root"). A relative path is resolved against the process's working directory at the time of the call; a path relative to a directory handle (`Bun.Glob`, recursive `readdir`) through `get_fd_path`.
+- **Bounded:** 10,000 paths and names or 4 MB per file (`MAX_INPUTS`, `MAX_BYTES`); beyond that the bit `TOO_MANY` is set and the file is not stored.
+
+#### Where the hooks are, and why there
+
+The hooks are where a JS API names a path, not in `bun_sys::open` / `stat`. The system-call layer would also catch what Bun reads for itself: above all the resolver's directory listings, which would make "a file was added next to a module" an input of every test that imports the module (the scan already resolves afresh each run), and it has dozens of entry points per platform (`open`, `openat`, `open_a`, the libuv forms on Windows). An API hook that is missing is a false hit, so each family got the narrowest point that every call of the family goes through:
+
+| API family | Hook | What is recorded |
+| --- | --- | --- |
+| `node:fs` sync, callback, promises; `fs.createReadStream`; the JS fallbacks of `cpSync`, `opendir`; compiled-code sync functions | `NodeFS::dispatch` and `uv_dispatch` (`src/runtime/node/node_fs.rs`): every operation of `NodeFSFunctionEnum` goes through them, and `FsArgument::paths()` already names the path. `record_test_inputs` maps the operation: `access`, `exists`, `stat`, `lstat`, `readlink`, `realpath` → `Stat`; `readdir`, `readFile`, `copyFile` (source), `link` (source) → `Read`. | the path |
+| `fs.open` | `NodeFS::open` / `uv_open`: `Read` unless the flags say write-only | the path |
+| recursive `readdir` | the root in `Binding::run_readdir`, each subdirectory where it is opened (`readdir_with_entries_recursive_async`, `..._sync`) | each directory |
+| `fs.cp`, `fs.promises.cp`, `fs.cpSync` | Off macOS, and with any option that the native copy lacks, a directory is walked by the JS fallback (`internal/fs/cp*.ts`) with `stat`, `readdir` and `copyFile`, all through `dispatch`: followed file by file. The native entry (`Binding::cp`, `cp_sync` → `record_test_inputs_of_copy`) records the source, and when the source is a directory (macOS: one `clonefile()` of the tree) sets `untracked::COPY`. | each file, or not stored |
+| `Bun.file(path)` and everything done with it (`text`, `stream`, `exists`, `size`, `stat`, `slice`, a `Response` body, the source of `Bun.write`) | `Blob.rs` `file()`, the constructor: one point instead of one per reader | the path, `Read` |
+| `fetch("file:…")` | `fetch.rs`, where the path is made | the path, `Read` |
+| `Bun.Glob`, `fs.glob` | `SyscallAccessor` in `src/glob/GlobWalker.rs`: `iterate` (a directory that is listed), `statat` / `lstatat` (a literal component that is asked about) | each directory listed, each path asked about |
+| modules loaded at run time | `transpile_source_code_of_any_provenance` (`jsc_hooks.rs`) and `RuntimeTranspilerStore::transpile` (`bun_jsc`): every module the loader reads from a file | the path, as a module |
+| `Bun.mmap` | `BunObject.rs` `mmap` | the path, `Read` |
+| `bun:sqlite`, `node:sqlite` | before `sqlite3_open_v2` in `JSSQLStatement.cpp` and `NodeSqlite.cpp` → `Bun__TestInputs__recordDatabase` (skips `:memory:` and `""`, strips `file:` and `?…`) | the database file, `Read` |
+| `process.env`, `Bun.env`, `import.meta.env` | `GlobalObject::processEnvObject()` wraps the map in a `Proxy` (`recordingEnv` in `ProcessObjectInternals.ts`) when `Bun__TestInputs__wrapsEnv()`: traps `get`, `has`, `getOwnPropertyDescriptor` (a name) and `ownKeys` (all) | names, or "all" |
+| `Bun.spawn`, `Bun.spawnSync`, `node:child_process` | `spawn_maybe_sync` (`js_bun_spawn_bindings.rs`) | `untracked::SPAWN` |
+| `` Bun.$ `` | `create_shell_interpreter` | `untracked::SHELL` |
+| `Bun.build` | `JSBundler::build` | `untracked::BUILD` |
+
+`process.env` is a proxy only when the cache was asked for (`TestCache::prepare`, before the first global object is made, also in a worker started with `--test-worker-inputs`). The exotic `JSEnvironmentVariableMap` was not given a `getOwnPropertySlot` of its own: reads of absent properties would have to be made uncacheable for every user of `process.env`, cache or not. With the proxy nothing changes for a run without `--cache`. A Worker gets its `process.env` as a copy that is made by listing the parent's, so a test file that starts a Worker depends on the whole environment (tested).
+
+#### What a recorded input is, and its state
+
+`Input { kind, name, state }` (`TestCache.rs`), `name` relative to the working directory with `/`:
+
+| kind | state |
+| --- | --- |
+| `read` | `file:<SHA-256 of the bytes>`, `dir:<SHA-256 of the sorted names>`, `absent`, or `other` (a FIFO, socket or device is not read) |
+| `stat` | `size:<bytes>`, `dir`, `absent`, `other` |
+| `env` | `set:<SHA-256 of the value>` or `unset`. The value is never written: a cache directory may be shared |
+| `allenv` | `set:<SHA-256 of every name and value>`, without `BUN_TEST_CACHE_DIR` and `BUN_DEBUG_TEST_CACHE` |
+
+Left out of a file's list: modules that are in its static closure or in a preload's (the key has them), variables that are in every key (§4.5), and what is outside the project root (a worker's list is filtered again by the coordinator). Environment values come from a copy of the loader's map taken in `Cache::begin`, before a test can assign to `process.env`.
+
+Modification times are not part of a state (Go hashes them for `stat`): they differ between checkouts, and entries are shared. A test that asserts on `mtime` is not tracked (documented).
+
+**Decided: listing the environment hashes all of it** rather than not storing. `{ ...process.env }` and `Object.keys(process.env)` are common (the `debug` package, anything that passes its environment on), and "never stored" would lose those files everywhere, while "all variables" still hits within one shell or one CI job definition. Go does not log `os.Environ()` at all.
+
+#### Files that the test writes (decided: Go's rule, with a shorter margin)
+
+Go does not cache a test when an input was modified less than 2 s before the check. Here: when a result is about to be stored, each input is stat'ed, and if its modification time is not older than `started − 100 ms` (`MODIFIED_MARGIN_NS`; 2 s when the time has no fraction of a second, i.e. the file system may keep whole seconds), **the result is not stored** (`cache nostore f.test.ts (out/x.json was modified while it ran, or just before)`). `started` is when the file began to run (the first file of the process when files share a global). For an input that is absent, the nearest directory above it that exists is the one looked at: whatever created or removed the file modified it.
+
+- This needs no hook on any write API, so it also covers a file written by a child, by `bun:sqlite`, or by another process during the run.
+- The margin covers the file system clock (Linux stamps files with the coarse clock, up to a tick behind `CLOCK_REALTIME`). 100 ms rather than 2 s so that "edit a fixture, run" stores on that run.
+- Consequences: a test that writes a file in the project and reads it back is never stored (tested; it should write to a temporary directory). A test that only writes is stored. `fs.createWriteStream(path)` and `Bun.write(Bun.file(path), …)` count as reads of `path`, because `Bun.file()` is the hook: such a test is not stored either when `path` is in the project. `Bun.write(path, …)` and `fs.writeFile` do not.
+- `ctime` is not used: a test could not make a fixture "old" (`utimes` does not set it), and the tests here need that.
+
+#### Storage and lookup: Go's two levels (decided)
+
+```
+<root>/v3/<hh>/<file_key>      the list: what the file read when it last passed, with the states found then
+<root>/v3/<hh>/<result_key>    the result (entry format 3)
+result_key = H("bun-test-cache result 1", file_key, [(kind, name, state)] sorted)
+```
+
+- **Lookup** (`Cache::lookup`): read the list at `file_key` → state of each input now → `result_key` → read the entry. A hit touches both files (§5.4). On a miss, the first input whose state differs from the one written in the list is named: `cache miss a.test.ts (data/users.json changed)`, `(env API_URL changed)`, `(the environment changed)`; `(no entry)` when there is no list, or nothing on it changed.
+- **Store** (`Cache::store` → `inputs_of`): the entry at `result_key` first, then the list at `file_key`, each through a temporary file and a rename. A list without its result is a miss; a result without a list is never found, and the trim removes it.
+- **Why two levels and not one file per key:** results for different states of the inputs coexist, so going back and forth between two versions of a fixture, or two values of a variable, is a hit both ways (tested). The list is overwritten by the last pass, as in Go: if the file reads other things on another run (a branch not taken), the next lookup computes a key that has no result, the file runs and the list is replaced.
+- Both kinds of file have 64-hex names in the same directories, so `trim`, `--clear-cache` and the concurrency rules of §5.3 needed no change.
+- **Cost of a lookup:** one `stat` per input, and for a `read` input one read and SHA-256, remembered for the run by path and by `(inode, size, mtime, ctime)` (`Cache::states`), so a fixture that 500 test files read is hashed once. The same memory serves the store. A size/mtime shortcut *across* runs is not used: it could give a false hit (Go does not trust it either). Bounded by `MAX_INPUTS` per file. Measured below.
+
+#### Files that share a global (decided: what was read is handed on, modules are not)
+
+With `--isolate` (and so `--parallel`) each file has a new global and module registry, and the recorder is emptied between files (`InputTracker::begin_file`): a file's list is what it read. A preload is evaluated again for each file, inside the file's window, so its reads are on each list.
+
+Without `--isolate`, with `--isolate=modules` and with `--parallel --no-isolate`, a module is evaluated once per process. A read at import time by a shared module happens only for the first test file that imports it (the problem upstream PR #49350 names), and so does a read that a shared module does lazily and remembers. So in those modes **every file is taken to have read everything that the files before it in the same process have read** (`InputTracker { shared: true }`: files, variables and the "cannot be followed" bits accumulate; `started` is the start of the first file). No file can be a false hit for a read that an earlier file did on its behalf.
+
+- Cost in hit rate: a change to a fixture runs its reader and every file after it; one file that spawns a child keeps every later file of the process from being stored (`cache nostore c.test.ts (it, or a file that ran before it in the same process, spawned a child process)`). The user docs recommend `--isolate` or `--parallel` with `--cache`.
+- **Module loads are not handed on.** If they were, an edit to one test file would run every file after it (its own source is a module that the files after it "loaded"), which is what phase 4 fixed. The price is the leak that decision 5 already accepts (R5): without `--isolate`, a module that an earlier file loaded through `createRequire()` is in the registry, a later file that requires it the same way causes no load, and that module is not on its list. With `--isolate` it is.
+- The alternative, attributing a read to the module being evaluated and adding it to every file whose graph has the module, needs to know which module is evaluating across `await` and nested imports, and does not cover the lazy case. Not done.
+
+#### Preloads and Workers
+
+- A preload's static closure is in the global key (phase 3). What it reads at run time is on the list of each file as above: per file with isolation, handed on without.
+- A `Worker` runs in the same process: its file reads and module loads go to the same recorder and are on the list of the test file that is running. Its `process.env` is a copy made by listing the parent's, which records "all variables". A Worker that outlives its test file adds its later reads to the next file's list (harmless).
+
+#### `--parallel`
+
+`build_worker_argv` adds `--test-worker-inputs <project root>` when the coordinator has a cache. The worker starts the recorder (`start_recording_in_worker`), keeps an `InputTracker` (handing on when it runs with `--no-isolate`), and appends one string to `FileDone`: `RuntimeInputs::encode` (`t <start>`, `u <bits>`, `c`, `E`, `e <name>`, `s|r|m <path>` lines, closed by `.`). The coordinator decodes it in `store_from_worker`, drops paths outside the project root, and computes the states itself. A string that is empty, cut short, does not end with `.`, or lists more than `MAX_INPUTS` is "what it read is not known": not stored. The recorder's 4 MB cap keeps the frame far below `Frame::str`'s 64 MB.
+
+#### `--watch`
+
+`Cache::inputs()` now also has every path of every list that a lookup read and every path that a store listed, so an edit to a fixture restarts the run and only its readers run (tested, for a file that was cached before the watcher started and for one that ran under it). Directories that were listed are handed to the watcher like files; whether the watcher then reports a file that is added to one was not tested. A file that appears is in any case noticed by the next run.
+
+#### `[test] cacheInputs`, `cacheExclude`
+
+- `cacheInputs = ["drizzle/**/*.sql", "fixtures", "schema.prisma"]`: each entry is a glob (walked from its `glob_parent`), a directory (every file below it) or a file (hashed as absent when missing), relative to the working directory. `(path, hash)` of every match, sorted, is in the global key, and the files are watched. `node_modules` and `.git` are not walked, links to directories are not followed, more than 100,000 matches makes the run uncacheable.
+- `cacheExclude = ["**/*.integration.test.ts"]`: a test file whose path relative to the working directory matches has no key (`cache skip f (cacheExclude has "…")`).
+- Both must be arrays of strings (bunfig error otherwise). No in-file opt-out was added: there is no existing per-file directive besides the environment docblock, and `cacheExclude` covers it.
+
+#### Not stored, and not tracked
+
+| Thing | Behaviour | Why |
+| --- | --- | --- |
+| Child processes (`Bun.spawn*`, `node:child_process`) | **not stored** | what a child reads is unknown; upstream #49342 proposes the same |
+| `` Bun.$ `` | **not stored** | its builtins read files and it spawns |
+| `Bun.build()` | **not stored** | the bundler reads its inputs on its own threads, unhooked |
+| native `fs.cp` of a directory (macOS `clonefile`) | **not stored** (not run here: Linux walks the tree in JS, which is followed) | the tree is copied in one call |
+| more than 10,000 inputs | **not stored** | bound on the cost of a lookup |
+| Network, databases, Redis, S3 | not tracked, documented | as Go; most integration suites talk to a local server. `cacheInputs` and `cacheExclude` are the way out |
+| Clock, randomness | not tracked, documented | as Go |
+| Variables read natively (`Bun.sql`, `Bun.redis`, `Bun.s3`, `fetch` proxies) | not tracked, documented; `cacheEnv` | they read the loader's map, not `process.env` |
+| N-API addons, `bun:ffi` | not tracked, documented | foreign code |
+| `import.meta.resolve()`, `Bun.resolveSync()`, plugins, `mock.module(computed)` | not tracked, documented | resolution probes are not recorded |
+| `mtime` of a file | not tracked, documented | not portable between checkouts |
+
+**A child that is Bun itself** could inherit the recorder: the parent would pass a pipe (or a file) in an environment variable, the child would start `test_inputs` with the same root and write `RuntimeInputs::encode` at exit, and the parent would merge it instead of setting `SPAWN`. It needs the child's exit to be awaited before the file ends, and a rule for children that outlive it. Not done.
+
+#### The dependency record
+
+The list at `<file_key>` is the run-time half of the dependency record of §4.4: a self-describing text file with the test file's path and `(kind, path or name, state)` lines. The static half (the import closure with hashes) is recomputed by the scan on every run and is not written: for a suite of 500 files with 2,000-module closures it would be a million lines per cold run. `--changed` and `--since-last-run` are unchanged; §10 says how they would read the lists.
+
+#### Tests
+
+`test/cli/test/test-cache-inputs.test.ts` (new file: `test-cache.test.ts` is about what is known before a file runs and is 2,500 lines). Fixtures are made an hour old before each run (`age`), because a fixture written just before the run is, by the rule above, not stored.
+
+- the repro of oven-sh/bun#49342, including the way back to the first contents (two results under one key);
+- one test per read API (32): `readFileSync`, `readFile` callback and promise, a relative path, `openSync`, `promises.open`, `createReadStream`, `Bun.file` `text` / `stream` / `exists` / `size` / `stat`, `fetch(file:)`, `statSync`, `lstatSync`, `promises.stat`, `existsSync`, `accessSync`, `copyFileSync`, `readdirSync`, `promises.readdir`, both recursive, `opendirSync`, `Bun.Glob` `scanSync` / `scan`, `fs.globSync`, `promises.glob`, `Bun.mmap`, `createRequire()` of a JSON file, `bun:sqlite`, `node:sqlite`: stored, hit, hit after unrelated files change and appear, miss that names the input after the change (an edit, an added file, an added nested file, or a removal);
+- absent then created; outside the project, `node_modules` and the cache directory are not listed; write-then-read is never stored while write-only is; a file with a modification time that is not before the run; 3,000 inputs stored and re-checked, 10,001 not stored; `cpSync` and `promises.cp` of a directory followed file by file;
+- variables through seven ways of reading one (changed, empty, unset, back), the value is not in the cache, four ways of listing, a module that reads at import, a Worker;
+- `Bun.spawnSync`, `Bun.spawn`, `child_process`, the shell, `Bun.build` not stored, serial and under `--parallel`; a local `Bun.serve` + `fetch` is stored;
+- a shared module that reads at import, in serial, `--isolate`, `--parallel`, `--isolate=modules` and `--parallel --no-isolate`; handing on without `--isolate` and not with it; an edit to a test file still runs that file alone; a spawn keeps later files from being stored; preload reads (file and variable) in three modes;
+- `cacheInputs` (ten changes), `cacheExclude` (serial and parallel), validation of both;
+- the exact text of a list; seven damaged lists; `--watch` with an edit to a fixture, twice.
+
+#### Not done, not verified
+
+- Windows and macOS were compiled (`bun run rust:check-all`, 12 targets) and not run. On Windows the names of environment variables are not case-insensitive here (`env_state` looks the name up as it was read), `uv_dispatch` / `uv_open` have the hooks but never ran, and `Bun.mmap` does not exist. On macOS the `clonefile` path of `fs.cp` (not stored) never ran.
+- No audit at the system-call level that the hooks see every read (R12).
+- The recorder is not inherited by a child that is Bun; files with a computed `import()` stay uncacheable; no in-file opt-out; `--changed` and `--since-last-run` do not read the lists (§10).
+- The test fixtures of this repository's own suites (`test/node_modules`) are not installed in this worktree: `test/js/bun/glob/scan.test.ts` and `test/js/node/process/process.test.js` could not be loaded, before or after the change.
+- `process.env` as a `Proxy` was tested for the behaviours in "process.env behaves as it does without the cache" only (R15).
+
+#### Measured
+
+**Debug build** (`bun-debug`, with ASAN, 10 to 100 times slower than release), on a 16-core machine that other jobs were loading (load average 11 to 17 during the runs, so the absolute times are worse than the phase 3 table above and only the ratios within one table mean something). Wall time of `bun test`, median of 3, cache directory removed before each cold run.
+
+Fixture A, the phase 3 shape: 500 test files (2 tests each) × 3 modules + 1 shared module = 2,001 sources in 25 directories, one `package.json`, `tsconfig.json` and lockfile; the tests read nothing.
+
+| Run | serial | `--parallel` (16 workers) |
+| --- | --- | --- |
+| no cache | 16.36 s | 4.40 s |
+| `--cache`, empty cache | 17.11 s (+5 %) | 5.28 s (+20 %, +0.9 s) |
+| `--cache`, everything cached | 1.11 s | 1.12 s |
+
+Fixture B: the same, and the first test of each file reads 20 of 200 JSON files of 2 KB with `readFileSync`.
+
+| Run | serial | `--parallel` |
+| --- | --- | --- |
+| no cache | 19.72 s | 6.86 s |
+| `--cache`, empty cache | 23.16 s (+17 %) | 8.06 s (+17 %) |
+| `--cache`, everything cached | 2.76 s | 1.47 s |
+
+- The scan, the keys and 500 lookups cost about 1.1 s here (0.7 s in phase 3's quieter measurement); each lookup now reads two small files instead of one.
+- With `--parallel` every list has the 20 files that its test read: 10,000 `stat`s and 200 hashes add about 0.35 s to an all-hit run (1.47 s against 1.12 s).
+- Serial without `--isolate`, the lists are cumulative (decision 19): after the first dozen files every list has all 200 fixtures, close to 100,000 inputs to `stat` over the run, and the all-hit run takes 2.76 s. That is the price of that mode, on top of its lower hit rate.
+- Cold, the recorder and the store add 3.4 s to 19.7 s in serial for fixture B (10,000 recorded reads, close to 100,000 inputs stat'ed and written to 500 cumulative lists, 1,000 cache files written); the run was not profiled.
+
+**Release build** (`bun run build:release`, 1.4.6 of this branch), same machine, load average 6 to 8, median of 5:
+
+| Run | A, serial | A, `--parallel` | B, serial | B, `--parallel` |
+| --- | --- | --- | --- | --- |
+| no cache | 0.27 s | 0.39 s | 0.40 s | 0.71 s |
+| `--cache`, empty cache | 0.36 s | 0.48 s | 0.69 s | 0.83 s |
+| `--cache`, everything cached | 0.05 s | 0.03 s | 0.19 s | 0.07 s |
+
+- In release the scan, the keys, the lookups and 1,000 cache files cost about 0.09 s for 2,001 sources (A, cold against no cache), and an all-hit run of 500 files takes 30 to 50 ms.
+- Checking 20 files per test file adds about 40 ms to an all-hit run (B `--parallel` warm against A).
+- The cumulative lists of serial without `--isolate` cost 0.29 s cold and 0.14 s warm on B: the run itself is only 0.4 s, so here that mode pays more for the cache than the tests cost. With real test files the proportion is smaller, but the lists stay as long.
+- These test files are trivial. A suite whose files take 100 ms each would show the cache's cost as noise and its saving as nearly the whole run.
+
+**The hooks with the cache off.** Each hook is `if bun_sys::test_inputs::is_recording() { … }` with `is_recording` `#[inline(always)]` over one static `AtomicBool`; the recording functions are `#[cold]`; `process.env` is the same object as before unless `--cache` was given; nothing allocates or locks on the off path. There is no build of this tree without the hooks to compare with, so the nearest measurement is the release build against the installed Bun 1.4.4 (two versions apart, so this bounds the cost and does not isolate it), best of 5 runs of 300,000 calls, ns per call: `fs.existsSync` 1082 against 1047, `fs.statSync` 1449 against 1432, `fs.readFileSync` 3523 against 3511, `Bun.file(p).size` 1607 against 1579, `process.env.HOME` 1 against 1. The differences (1 to 3 %) are within what two runs of one binary give on this machine. The slice of `node:fs`, `Bun.file`, glob, sqlite, spawn, worker and `process.env` test files named in the phase report ran green with the cache off (debug build).
 
 ## 8. Decisions
 
@@ -391,9 +578,24 @@ Made in phase 4 by the implementer, for the user to confirm:
 11. **`--dots` prints nothing for a cached file.**
 12. **`--hot` bypasses; `--watch` is supported.**
 
+Made in phase 5 by the implementer, for the user to confirm:
+
+13. **Hooks at the JS API, not at the system call** (§7): `NodeFS::dispatch`, `Bun.file()`, the glob walker, the module loader, `Bun.mmap`, the two sqlite opens, and a `Proxy` around `process.env`. A new file API that goes around these has to be hooked, or its reads are not inputs.
+14. **Only the project root is in scope**, without `node_modules`, the cache directory and the temporary directory (Go's module-root rule).
+15. **A file modified during the run, or in the 100 ms before it (2 s on a file system with whole seconds), keeps the result from being stored.** Go's rule with a shorter margin. So write-then-read inside the project is never cached.
+16. **Listing the environment makes every variable an input** (not "not stored").
+17. **Child processes, the shell, `Bun.build()` and a native directory copy: not stored. Network, clock, randomness: not tracked, documented.** Network use does not make a file uncacheable.
+18. **Two levels, as Go:** the list under the file's key (the last pass wins), results under a key of the list's states (several coexist).
+19. **Without `--isolate`, what was read is handed on to every later file of the process; module loads are not** (§7). Safe for data that a shared module reads; costs hit rate; keeps "an edit to one test file runs that file". The stricter alternative (hand on module loads too) closes the `createRequire` leak of R5 at the price of running every file after an edited one.
+20. **`cacheInputs` / `cacheExclude`** as the two escape hatches; no in-file directive.
+21. **Modification times are not part of an input's state** (Go's `stat` hash has them): entries stay shareable between checkouts.
+22. **Files that the scan flags (computed `import()`, `import.meta.glob`, macros) stay uncacheable** although the run-time record could now cover computed imports.
+
 Still open:
 
 - Whether `BUN_DEBUG_TEST_CACHE` should grow into a user-facing `--cache-explain` that also lists the inputs.
+- Whether a spawn at *test* time (as opposed to import time) should stop being handed on to later files without `--isolate` (19): it is the main cost of that mode for suites where a few files spawn.
+- Whether the always-tracked variable list should grow by the ones Bun's native clients read (`DATABASE_URL`, `PG*`, `REDIS_URL`, `HTTP(S)_PROXY`, `NO_PROXY`; not `AWS_*`, whose session tokens rotate).
 
 ## 9. Risks
 
@@ -405,16 +607,22 @@ Still open:
 - **R6, mutations at run time:** tests that write into the source tree (inline snapshots, generated fixtures) change their own key after the run. Do not store when `write_inline_snapshots` touched the file. Phase 5 handles the general case.
 - **R7, `--aot` / compiled runs** are excluded for now. Supporting them needs the compiled program's identity in the key.
 - **R9, `describe.shuffle` without `--seed`.** The seed drawn for it is not in the key. Solved in phase 2 without a parser flag: a file that shuffled under a drawn seed is not stored (`Summary::shuffled`).
-- **R10, what is still not an input after phase 3:** files read at run time, env vars outside the list and `cacheEnv`, `node_modules` contents that differ from the lockfile, modules loaded through APIs the parser flag does not see, the network, the clock, child processes. The user docs list them; the feature stays opt-in and marked experimental until phase 5.
+- **R10, what is still not an input after phase 5** (each is in the user docs): the network and what servers hold; the clock and randomness; variables read natively by `Bun.sql` / `Bun.redis` / `Bun.s3` / `fetch` proxies; files read by N-API addons and `bun:ffi`; files outside the project root; `node_modules` contents that differ from the lockfile; what `import.meta.resolve()` / `Bun.resolveSync()` find; plugins; a file's `mtime`; `JEST_WORKER_ID`-style variables, which differ per worker while the coordinator's value is the one hashed.
+- **R12, a file API without a hook is a false hit.** The hooks are per API family (decision 13). Known not to be hooked: `Bun.build` and the shell (both make the file not stored instead), `HTMLRewriter`/`Bun.serve` static routes that take a path without `Bun.file()`, `fs.watch`, `process.binding`, `Bun.openInEditor`, `Bun.Transpiler` (reads nothing), `Bun.write(dest, …)`'s destination (a write). Not audited: every `node:*` module outside `node:fs` that takes a path (`node:readline`'s history file, `node:tls` certificate options take contents, not paths; `node:worker_threads` goes through the module loader). A system-call-level audit (`strace` of a suite, compared with the lists) would be the way to check, and was not done.
+- **R13, the modified-during-the-run rule rests on clocks.** A file system whose clock is behind the system's by more than 100 ms (NFS with a skewed server) can make a file that the test wrote look older than the run, and its state when the test read it is not the state that is stored. Go's 2 s has the same hole further out.
+- **R14, handing on without `--isolate` is by process, in run order.** It is sound for reads; it is not for module loads (decision 19), nor for anything else of R5.
+- **R15, `process.env` is a `Proxy` under `--cache`.** `util.types.isProxy(process.env)` is true, and code that needs the exotic object itself (structured clone has an allowlist for it) sees a proxy. On Windows it already is one. The tests of `process.env` in `test/js` were run without the cache only.
 - **R11, configuration above the project is not tracked** (phase 4, §4.6). The resolver reads `package.json` and `tsconfig.json` up to the filesystem root; the key stops at the project root. A project with no `package.json` or `tsconfig.json` of its own that inherits `"type": "module"`, `paths` or JSX settings from a directory above it gets a false hit when that file changes. The user docs list it under "not tracked". A project root that is wrong has the same effect: the root is the nearest directory with a lockfile, so a stray `yarn.lock` in a home directory makes the home directory the root (then more is hashed, not less), and a monorepo package run from its own directory with no lockfile anywhere stops at that directory.
-- **R8, shared caches trust their contents.** With relative keys, an entry written by another checkout or machine is replayed as a pass. That is the point of sharing, but it means the cache directory must be as trusted as the test results themselves.
+- **R8, shared caches trust their contents.** With relative keys, an entry written by another checkout or machine is replayed as a pass. That is the point of sharing, but it means the cache directory must be as trusted as the test results themselves. Since phase 5 a list also holds the names of the variables that a test read and an unsalted SHA-256 of each value: a short secret could be guessed by whoever can read a shared cache directory.
 
-## 10. Upstream context
+## 10. Upstream context, and how to propose this
 
-Not implemented here; recorded so that this design does not diverge from where upstream is going.
-
-- **PR #49350** (open): makes preloads entry points of the `--changed` module-graph scan and keeps deleted/renamed imports in the changed set. When it lands it changes `ChangedFilesFilter::filter`; the entry-point list and the changed set are both on the `--changed` side of the `ModuleGraphScan` split, so the merge should stay local to that file. Phase 3 wants preloads as scan entry points for the same reason.
-- **Issue #49342**: record the paths each test file reads, stats or lists at run time (`node:fs`, `Bun.file`, `Bun.Glob`; tests that spawn non-Bun children always run) in a per-file on-disk record. This is phase 5's tracking, stored as the dependency record of §4.4.
-- **Issue #48254**: `--since-last-run`. With persisted dependency records it is "run the files whose record no longer matches the tree, plus those that failed last time", with no git involved.
-
-Because of these, the dependency record (static modules now, run-time reads later, with content hashes) is designed as a component that the result cache consumes, not one it owns (§4.4).
+- **Issue #48254** asks for `--since-last-run`; **issue #49342** asks for a per-file record of the paths each test file reads, stats or lists at run time (`node:fs`, `Bun.file`, `Bun.Glob`; tests that spawn non-Bun children always run) so that `--changed` can see data files. **PR #49350** (preloads as entry points of the `--changed` scan; deleted and renamed imports) declined the recorder because it needs an on-disk store and named the shared-module problem.
+- What this branch has that those need:
+  - the **recorder** (`src/sys/test_inputs.rs` and its hooks, §7): exactly #49342's list, plus environment variables, sqlite, mmap and run-time module loads, with "spawned a child ⇒ not stored";
+  - the **store**: the list per test file, on disk, self-describing (§5.2);
+  - the **answer to PR #49350's objection**: per-file lists under `--isolate` / `--parallel`, handing on without (decision 19);
+  - preloads as scan entry points (phase 3, the idea of #49350).
+- **How `--changed` would read the lists (not done):** today a list is found by the file's key, which needs the scan. `--changed` has the scan already (`ChangedFilesFilter::filter`), so after its backward walk from the changed files it would, for each remaining test file, read the list at the file's key and add the file to the affected set when a changed path is on it (`stat`/`read` inputs are project-relative paths, the same form as git's). No hashing is needed there: git says what changed. A file with no list (never passed under `--cache`) has to be treated as affected, or `--changed` keeps today's behaviour for it. This is a small change, but it makes `--changed` depend on a cache that may be cold or shared, so it should be its own flag or its own PR.
+- **How `--since-last-run` would (not done):** it is `--cache` with a different report: run the files whose lookup misses (no list, an input changed, a module or flag changed) plus the files that failed last time, which are exactly the files that have no stored result. `bun test --cache` already runs that set; `--since-last-run` would add "and do not print the cached ones", and would want the key *without* the flags that only select tests.
+- **Proposing it.** In three PRs, each useful alone: (1) `ModuleGraphScan` extraction + `--cache` for static inputs (phases 1 to 4), opt-in and marked experimental; (2) the recorder and the two-level store (phase 5), which is what #49342 asks for and can cite it; (3) `--changed` reading the lists, closing #49342, and `--since-last-run` on top, closing #48254. The questions a reviewer will ask first are decisions 13 (why not the system-call layer), 15 (the mtime rule), 19 (no `--isolate`) and the `Proxy` around `process.env` (R15); the measurements are in §7.
