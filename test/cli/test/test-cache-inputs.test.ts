@@ -65,8 +65,8 @@ async function run(cwd: string, args: string[] = [], env: Record<string, string 
 const outcome = ({ ran, cached, misses, unstored, skips, exitCode }: Run) => ({
   ran,
   cached,
-  // "no entry" is every file of a first run, and a file whose key has changed.
-  misses: Object.fromEntries(Object.entries(misses).filter(([, why]) => why !== "no entry")),
+  // "no entry" is every file of a first run, and a file whose key has changed ("no entry: <what changed>").
+  misses: Object.fromEntries(Object.entries(misses).filter(([, why]) => !why.startsWith("no entry"))),
   unstored,
   skips,
   exitCode,
@@ -537,6 +537,58 @@ describe.concurrent("bun test --cache and the environment that a test reads", ()
     expect(outcome(moved)).toEqual(hit("t.test.ts"));
   });
 
+  test("a test that lists the variables does not depend on the ones that a shell sets for each session", async () => {
+    using dir = tempDir("test-cache-inputs-env-volatile", {
+      ...project,
+      "lists.test.ts": testFile("lists", `expect(Object.keys(process.env).length).toBeGreaterThan(0);`),
+      "reads.test.ts": testFile("reads", `expect(process.env.COLUMNS).not.toBe("never");`),
+    });
+    const cwd = String(dir);
+    const env = { OLDPWD: "/one", SHLVL: "1", COLUMNS: "80", LINES: "24", _: "/usr/bin/one", TMUX_PANE: "%1" };
+    const args = ["--isolate"];
+    expect(outcome(await run(cwd, args, env))).toEqual(stored(["lists", "reads"]));
+    const elsewhere = { OLDPWD: "/two", SHLVL: "2", COLUMNS: "80", LINES: "50", _: "/usr/bin/two", TMUX_PANE: "%2" };
+    expect(outcome(await run(cwd, args, elsewhere))).toEqual(hit("lists.test.ts", "reads.test.ts"));
+    // Read by its name, in a file that does not list them, such a variable is an input like any other.
+    expect(outcome(await run(cwd, args, { ...env, COLUMNS: "120" }))).toEqual({
+      ...stored(["reads"]),
+      cached: ["lists.test.ts"],
+      misses: { "reads.test.ts": "env COLUMNS changed" },
+    });
+    expect(outcome(await run(cwd, args, { ...env, SOMETHING_ELSE: "1" }))).toEqual({
+      ...stored(["lists"]),
+      cached: ["reads.test.ts"],
+      misses: { "lists.test.ts": "the environment changed" },
+    });
+  });
+
+  test("the variables that Bun.SQL reads are inputs of the test file that makes the client, and of no other", async () => {
+    using dir = tempDir("test-cache-inputs-env-sql", {
+      ...project,
+      "sql.test.ts": testFile("sql", `expect(new Bun.SQL().options.hostname).toBe("localhost");`),
+      "plain.test.ts": testFile("plain", `expect(1).toBe(1);`),
+    });
+    const cwd = String(dir);
+    const args = ["--isolate"];
+    const env = { DATABASE_URL: "postgres://user@localhost:5432/one", PGHOST: undefined, PGPORT: undefined };
+    expect(outcome(await run(cwd, args, env))).toEqual(stored(["plain", "sql"]));
+    expect(outcome(await run(cwd, args, env))).toEqual(hit("plain.test.ts", "sql.test.ts"));
+    const changed = await run(cwd, args, { ...env, DATABASE_URL: "postgres://user@localhost:5432/two" });
+    expect(outcome(changed)).toEqual({
+      ...stored(["sql"]),
+      cached: ["plain.test.ts"],
+      misses: { "sql.test.ts": "env DATABASE_URL changed" },
+    });
+    // Without a URL the parts of one are read.
+    const parts = { DATABASE_URL: undefined, PGHOST: "localhost", PGPORT: "5432" };
+    expect(outcome(await run(cwd, args, parts)).misses).toEqual({ "sql.test.ts": "env DATABASE_URL changed" });
+    expect(outcome(await run(cwd, args, { ...parts, PGPORT: "5433" }))).toEqual({
+      ...stored(["sql"]),
+      cached: ["plain.test.ts"],
+      misses: { "sql.test.ts": "env PGPORT changed" },
+    });
+  });
+
   test("a variable that a module reads when it is loaded is an input of the test file", async () => {
     using dir = tempDir("test-cache-inputs-env-module", {
       ...project,
@@ -684,6 +736,41 @@ describe.concurrent("bun test --cache and files that share what they read", () =
       expect(outcome(await run(cwd, args))).toEqual(hit("a.test.ts", "b.test.ts", "c.test.ts"));
     },
   );
+
+  test.each([[["--isolate=modules"]], [["--isolate"]], [[] as string[]], [["--parallel=2"]]])(
+    "what Bun reads of process.env between two test files is not read by them %j",
+    async args => {
+      using dir = tempDir("test-cache-inputs-env-between", {
+        ...project,
+        "a.test.ts": testFile("a", `process.env.SET_BY_A = "1"; expect(1).toBe(1);`),
+        "b.test.ts": testFile("b", `expect(1).toBe(1);`),
+        "c.test.ts": testFile("c", `expect(1).toBe(1);`),
+      });
+      const cwd = String(dir);
+      const env = { UNRELATED: "1", OLDPWD: "/one" };
+      expect(outcome(await run(cwd, args, env))).toEqual(stored(["a", "b", "c"]));
+      // Not one of them has listed the variables, or read one that the run sets.
+      expect(Object.values(records(cwd)).flatMap(list => list.match(/^input (allenv|env set).*$/gm) ?? [])).toEqual([]);
+      const elsewhere = { UNRELATED: "2", OLDPWD: "/two", ADDED: "1" };
+      expect(outcome(await run(cwd, args, elsewhere))).toEqual(hit("a.test.ts", "b.test.ts", "c.test.ts"));
+    },
+  );
+
+  test("with --isolate=modules a test file that lists the variables still depends on all of them", async () => {
+    using dir = tempDir("test-cache-inputs-env-modules-lists", {
+      ...project,
+      "a.test.ts": testFile("a", `expect(1).toBe(1);`),
+      "b.test.ts": testFile("b", `expect(Object.keys(process.env).length).toBeGreaterThan(0);`),
+    });
+    const cwd = String(dir);
+    const args = ["--isolate=modules"];
+    expect(outcome(await run(cwd, args, { UNRELATED: "1" }))).toEqual(stored(["a", "b"]));
+    expect(outcome(await run(cwd, args, { UNRELATED: "2" }))).toEqual({
+      ...stored(["b"]),
+      cached: ["a.test.ts"],
+      misses: { "b.test.ts": "the environment changed" },
+    });
+  });
 
   test("without --isolate a file has read what the files before it have, with --isolate only its own", async () => {
     using dir = tempDir("test-cache-inputs-cumulative", shared);

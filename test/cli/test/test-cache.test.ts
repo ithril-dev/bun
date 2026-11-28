@@ -1164,7 +1164,8 @@ describe.concurrent("bun test --cache and packages", () => {
       const after = await runAfter(cwd, () => writeFileSync(join(cwd, lockfile), "# dep 1.0.1\n"));
 
       expect(after.ran).toEqual(["a", "b"]);
-      expect(after.misses).toEqual({ "a.test.ts": "no entry", "b.test.ts": "no entry" });
+      const why = `no entry: ${lockfile} changed`;
+      expect(after.misses).toEqual({ "a.test.ts": why, "b.test.ts": why });
       expect(after.exitCode).toBe(0);
     },
   );
@@ -1500,6 +1501,29 @@ describe.concurrent("bun test --cache and the environment", () => {
     expect(changed.exitCode).toBe(0);
   });
 
+  // Bun's own clients read these where no hook sees it, so they are in every key.
+  test.each([
+    ["REDIS_URL", "redis://localhost:6379", "redis://localhost:6380"],
+    ["VALKEY_URL", "valkey://localhost:6379", "valkey://localhost:6380"],
+    ["S3_BUCKET", "one", "two"],
+    ["S3_ENDPOINT", "http://localhost:9000", "http://localhost:9001"],
+    ["AWS_REGION", "us-east-1", "eu-west-1"],
+    ["AWS_SESSION_TOKEN", "one", "two"],
+    ["HTTP_PROXY", "http://localhost:3128", "http://localhost:3129"],
+    ["https_proxy", "http://localhost:3128", "http://localhost:3129"],
+    ["ALL_PROXY", "http://localhost:3128", "http://localhost:3129"],
+    ["NO_PROXY", "localhost", "localhost,example.com"],
+    ["no_proxy", "localhost", "localhost,example.com"],
+    ["SSL_CERT_FILE", "/nowhere/one.pem", "/nowhere/two.pem"],
+  ])("%s, which a client of Bun reads natively, is tracked", async (name, before, after) => {
+    using dir = tempDir("test-cache-env-native", loggedFixture);
+    const cwd = String(dir);
+    const changed = await runAfter(cwd, () => {}, ["--cache"], { [name]: before }, { [name]: after });
+    expect(changed.ran).toEqual(["a", "b", "c"]);
+    expect(changed.misses["b.test.ts"]).toBe(`no entry: env ${name} changed`);
+    expect(changed.exitCode).toBe(0);
+  });
+
   test("a tracked variable that is not set is not one that is set to anything", async () => {
     using dir = tempDir("test-cache-env-unset", loggedFixture);
     const cwd = String(dir);
@@ -1654,6 +1678,167 @@ describe.concurrent("bun test --cache says why", () => {
     ]);
   });
 
+  const explained = {
+    ...loggedFixture,
+    "package.json": JSON.stringify({ name: "explained" }),
+    "bun.lock": "{}",
+    "bunfig.toml": `[test]\npreload = ["./setup.ts"]\ncacheInputs = ["migrations"]\n`,
+    "setup.ts": `import "./setup-helper";`,
+    "setup-helper.ts": `export {};`,
+    "migrations/0001.sql": "create table a (id int);",
+    ".env": "FROM_FILE=1\n",
+  };
+
+  test.each([
+    ["a module", "deep.ts", `export const two = 2; // edited`, { "a.test.ts": "imports changed: deep.ts" }],
+    ["the test file", "b.test.ts", logged("b") + "// edited\n", { "b.test.ts": "imports changed: b.test.ts" }],
+    ["package.json", "package.json", JSON.stringify({ name: "explained", version: "2" }), "package.json changed"],
+    ["the lockfile", "bun.lock", `{ "lockfileVersion": 1 }`, "bun.lock changed"],
+    ["a preload", "setup.ts", `import "./setup-helper"; // edited`, "preload ./setup.ts changed: setup.ts"],
+    [
+      "what a preload imports",
+      "setup-helper.ts",
+      `export {}; // edited`,
+      "preload ./setup.ts changed: setup-helper.ts",
+    ],
+    [
+      "a file of cacheInputs",
+      "migrations/0001.sql",
+      "create table b (id int);",
+      "cacheInputs migrations/0001.sql changed",
+    ],
+    [
+      "a new file of cacheInputs",
+      "migrations/0002.sql",
+      "create table c (id int);",
+      "cacheInputs migrations/0002.sql changed",
+    ],
+    [".env", ".env", "FROM_FILE=2\n", ".env changed"],
+    [".env.local, which was not there", ".env.local", "FROM_FILE=3\n", ".env.local changed"],
+    ["tsconfig.json, which was not there", "tsconfig.json", "{}", "tsconfig.json changed"],
+  ] as [string, string, string, string | Record<string, string>][])(
+    "a miss after a change to %s says so",
+    async (_, file, contents, why) => {
+      using dir = tempDir("test-cache-why-key", explained);
+      const cwd = String(dir);
+      const after = await runAfter(cwd, () => writeFileSync(join(cwd, file), contents));
+      const everyFile = (why: string) => ({ "a.test.ts": why, "b.test.ts": why, "c.test.ts": why });
+      const expected = typeof why === "string" ? everyFile(why) : why;
+      expect(after.misses).toEqual(Object.fromEntries(Object.entries(expected).map(([k, v]) => [k, `no entry: ${v}`])));
+      expect(after.ran).toEqual(Object.keys(expected).map(name => name[0]));
+      expect(after.exitCode).toBe(0);
+      // What is stored now is what the next miss is compared with.
+      const back = await run(cwd);
+      expect(back.misses).toEqual({});
+    },
+  );
+
+  test("a miss says which flag-like part of the key changed: flags, bunfig, a variable", async () => {
+    using dir = tempDir("test-cache-why-flags", explained);
+    const cwd = String(dir);
+    const flags = await runAfter(cwd, () => {}, ["--cache", "--timeout=4000"]);
+    expect(flags.misses).toEqual({});
+    const other = await run(cwd, ["--cache", "--timeout=3000"], { TZ: "UTC" });
+    expect(other.misses["b.test.ts"]).toBe("no entry: flags changed; env TZ changed");
+    const unset = await run(cwd, ["--cache", "--timeout=3000"]);
+    expect(unset.misses["b.test.ts"]).toBe("no entry: env TZ changed");
+    writeFileSync(join(cwd, "bunfig.toml"), explained["bunfig.toml"] + "# edited\n");
+    const bunfig = await run(cwd, ["--cache", "--timeout=3000"]);
+    expect(bunfig.misses["b.test.ts"]).toBe("no entry: bunfig.toml changed");
+    expect(bunfig.exitCode).toBe(0);
+  });
+
+  test("a miss names three of the files that changed and counts the others, and a snapshot", async () => {
+    const modules = ["m1", "m2", "m3", "m4", "m5"];
+    using dir = tempDir("test-cache-why-many", {
+      "package.json": JSON.stringify({ name: "many" }),
+      ...Object.fromEntries(modules.map(name => [`${name}.ts`, `export const ${name} = 1;`])),
+      "many.test.ts": `
+        import { test, expect } from "bun:test";
+        ${modules.map(name => `import { ${name} } from "./${name}";`).join("\n")}
+        test("many", () => {
+          expect(${modules.join(" + ")}).toBe(5);
+          expect("kept").toMatchSnapshot();
+        });
+      `,
+    });
+    const cwd = String(dir);
+    // Writes the snapshot: bunEnv has CI set, where that needs --update-snapshots.
+    await run(cwd, ["--cache", "--update-snapshots"]);
+    const stored = await run(cwd);
+    expect(stored.unstored).toEqual({});
+    expect((await run(cwd)).misses).toEqual({});
+    for (const name of modules) writeFileSync(join(cwd, `${name}.ts`), `export const ${name} = 1; // edited`);
+    const after = await run(cwd);
+    expect(after.misses).toEqual({ "many.test.ts": "no entry: imports changed: m1.ts, m2.ts, m3.ts and 2 more" });
+    const snapshot = join(cwd, "__snapshots__", "many.test.ts.snap");
+    writeFileSync(snapshot, readFileSync(snapshot, "utf8") + "\n// edited\n");
+    const edited = await run(cwd);
+    expect(edited.misses).toEqual({ "many.test.ts": "no entry: __snapshots__/many.test.ts.snap changed" });
+    expect(edited.exitCode).toBe(0);
+  });
+
+  test("a file that changed before another test file last passed is not named, and the part is", async () => {
+    using dir = tempDir("test-cache-why-stale", {
+      ...loggedFixture,
+      "b.test.ts": loggedFixture["a.test.ts"].replaceAll('"a', '"b'),
+    });
+    const cwd = String(dir);
+    await run(cwd);
+    writeFileSync(join(cwd, "deep.ts"), `export const two = 2; // edited`);
+    // Only b.test.ts is stored with the new deep.ts.
+    const one = await run(cwd, ["--cache", "b.test.ts"]);
+    expect(one.misses).toEqual({ "b.test.ts": "no entry: imports changed: deep.ts" });
+    const all = await run(cwd);
+    expect(all.misses).toEqual({ "a.test.ts": "no entry: imports changed" });
+    expect(all.exitCode).toBe(0);
+  });
+
+  test("what explains a miss is kept apart for runs with and without --isolate, and --clear-cache removes it", async () => {
+    using dir = tempDir("test-cache-why-mode", loggedFixture);
+    const cwd = String(dir);
+    const cacheDir = join(cwd, ".test-cache");
+    await run(cwd);
+    const isolated = await run(cwd, ["--cache", "--isolate"]);
+    expect(isolated.misses).toEqual({ "a.test.ts": "no entry", "b.test.ts": "no entry", "c.test.ts": "no entry" });
+    writeFileSync(join(cwd, "b.test.ts"), logged("b") + "// edited\n");
+    expect((await run(cwd, ["--cache", "--parallel=2"])).misses).toEqual({
+      "b.test.ts": "no entry: imports changed: b.test.ts",
+    });
+    expect((await run(cwd)).misses).toEqual({ "b.test.ts": "no entry: imports changed: b.test.ts" });
+
+    const kinds = Object.values(cacheFiles(cacheDir)).map(text => text.split("\n")[0]);
+    expect(kinds.filter(kind => kind === "bun-test-cache-parts 1")).toHaveLength(6);
+    expect(kinds.filter(kind => kind === "bun-test-cache-files 1")).toHaveLength(2);
+    const parts = Object.values(cacheFiles(cacheDir)).find(
+      text => /^file a\.test\.ts$/m.test(text) && text.startsWith("bun-test-cache-parts"),
+    )!;
+    expect(
+      parts
+        .replace(/^(key|part) [0-9a-f]+/gm, "$1 <hash>")
+        .split("\n")
+        .filter(line => !line.includes(" env%20")),
+    ).toEqual([
+      "bun-test-cache-parts 1",
+      "key <hash>",
+      "file a.test.ts",
+      "part <hash> the%20build%20of%20Bun",
+      "part <hash> flags",
+      "part <hash> bunfig.toml",
+      "part <hash> lockfile",
+      "part <hash> .env%20files",
+      "part <hash> cacheInputs",
+      "part <hash> imports",
+      "part <hash> configuration",
+      "part <hash> snapshot",
+      "end",
+      "",
+    ]);
+    const cleared = await run(cwd, ["--clear-cache"]);
+    expect(cleared.stderr).toContain("Removed 8 cached test results from");
+    expect(existsSync(cacheDir)).toBe(false);
+  });
+
   test("a file that fails, or in which no test ran, says why it is not stored", async () => {
     using dir = tempDir("test-cache-why-not", {
       "fails.test.ts": logged("fails", "expect(1).toBe(2);"),
@@ -1739,6 +1924,57 @@ const cachedFiles = (stderr: string) =>
     .sort();
 
 describe.concurrent("bun test --cache --parallel", () => {
+  test("prints for a cached file what a run without workers prints, and nothing when only failures are shown", async () => {
+    using dir = tempDir("test-cache-parallel-lines", {
+      ...loggedFixture,
+      "skips.test.ts": `
+        import { test, expect } from "bun:test";
+        test("runs", () => expect(1).toBe(1));
+        test.skip("skipped", () => {});
+        test.todo("later");
+      `,
+    });
+    const cwd = String(dir);
+    // The block of cached files, and the line before and after it.
+    const block = (stderr: string) => {
+      const lines = stderr.split(/\r?\n/);
+      const first = lines.findIndex(line => line.includes("(cached)"));
+      const last = lines.findLastIndex(line => line.includes("(cached)") && !line.startsWith("Ran "));
+      return first < 0 ? [] : lines.slice(first - 1, last + 2);
+    };
+    const lines = [
+      "",
+      "a.test.ts (cached) 1 pass",
+      "c.test.ts (cached) 1 pass",
+      "skips.test.ts (cached) 1 pass, 1 skip, 1 todo",
+      "",
+    ];
+    for (const args of [
+      ["--cache", "--isolate"],
+      ["--cache", "--parallel=2"],
+    ]) {
+      await run(cwd, args);
+      writeFileSync(join(cwd, "b.test.ts"), logged("b") + `// edited for ${args[1]}\n`);
+      const mixed = await run(cwd, args, { BUN_DEBUG_TEST_CACHE: undefined });
+      expect(block(mixed.stderr)).toEqual(lines);
+      expect(mixed.stderr).toContain("b.test.ts:");
+      const all = await run(cwd, args, { BUN_DEBUG_TEST_CACHE: undefined });
+      expect(block(all.stderr)).toEqual([...lines.slice(0, 2), "b.test.ts (cached) 1 pass", ...lines.slice(2)]);
+      // An agent is shown failures only, with or without workers.
+      for (const quiet of [["--only-failures"], ["--dots"]]) {
+        const silent = await run(cwd, [...args, ...quiet], { BUN_DEBUG_TEST_CACHE: undefined });
+        expect(report(silent.stderr)).toEqual({
+          cached: [],
+          totals: ["4 pass", "1 skip", "1 todo", "0 fail", "4 expect() calls"],
+          ran: "Ran 6 tests across 4 files (4 cached).",
+        });
+      }
+      const agent = await run(cwd, args, { BUN_DEBUG_TEST_CACHE: undefined, AGENT: "1" });
+      expect(report(agent.stderr).cached).toEqual([]);
+      expect(report(agent.stderr).ran).toBe("Ran 6 tests across 4 files (4 cached).");
+    }
+  });
+
   test("stores what the workers ran, and then starts no worker for a file that is cached", async () => {
     using dir = tempDir("test-cache-parallel", loggedFixture);
     const cwd = String(dir);

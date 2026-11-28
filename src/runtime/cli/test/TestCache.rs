@@ -50,12 +50,14 @@ use crate::test_runner::snapshot::snapshot_file_path_of;
 pub(crate) type Key = [u8; SHA256::DIGEST];
 
 /// Bump when what is hashed, or how, changes.
-const KEY_FORMAT: &[u8] = b"bun-test-cache v4";
+const KEY_FORMAT: &[u8] = b"bun-test-cache v5";
 const DEFAULT_SUBDIR: &[u8] = b"@test@";
 
 /// The subdirectory of the cache directory. Bump with `ENTRY_FORMAT`.
 const ENTRIES_SUBDIR: &[u8] = b"v3";
 const ENTRY_FORMAT: &[u8] = b"bun-test-cache-entry 3";
+/// What the first line of a result begins with, in every format.
+const ENTRY_FORMAT_NAME: &[u8] = b"bun-test-cache-entry ";
 /// The first line of the file that a file's key names: what the file read when it last passed.
 const RECORD_FORMAT: &[u8] = b"bun-test-cache-inputs 1";
 /// Hashed first in the key of a result.
@@ -109,6 +111,72 @@ const TRACKED_ENV: [&[u8]; 6] = [
     b"NO_COLOR",
 ];
 const TRACKED_ENV_PREFIXES: [&[u8]; 3] = [b"LC_", b"BUN_", b"NODE_"];
+/// The variables that Bun's own clients read from the loader's map, where no hook sees the read, so they are in
+/// every key as well: `Bun.redis` (`valkey::Origin::url_from_env`), `Bun.s3` (`Loader::get_s3_credentials`),
+/// the proxies of `fetch` (`Loader::scheme_proxy`, `all_proxy`, `no_proxy_list`) and the certificates of TLS
+/// (`env_var::SSL_CERT_FILE`, `SSL_CERT_DIR`). A name that one of those starts to read belongs here.
+/// `Bun.sql` is not here: it reads `Bun.env`, which is recorded for the file that reads it.
+const TRACKED_NATIVE_ENV: [&[u8]; 24] = [
+    b"REDIS_URL",
+    b"VALKEY_URL",
+    b"S3_ACCESS_KEY_ID",
+    b"S3_SECRET_ACCESS_KEY",
+    b"S3_SESSION_TOKEN",
+    b"S3_REGION",
+    b"S3_ENDPOINT",
+    b"S3_BUCKET",
+    b"AWS_ACCESS_KEY_ID",
+    b"AWS_SECRET_ACCESS_KEY",
+    b"AWS_SESSION_TOKEN",
+    b"AWS_REGION",
+    b"AWS_ENDPOINT",
+    b"AWS_BUCKET",
+    b"http_proxy",
+    b"HTTP_PROXY",
+    b"https_proxy",
+    b"HTTPS_PROXY",
+    b"all_proxy",
+    b"ALL_PROXY",
+    b"no_proxy",
+    b"NO_PROXY",
+    b"SSL_CERT_FILE",
+    b"SSL_CERT_DIR",
+];
+/// What a shell or a terminal sets anew for each session, window or command: not part of what a test file that
+/// lists the environment depends on. Listing reads every variable by its name too, so in such a file a read of
+/// one of these by name cannot be told from the listing; in a file that does not list, it is an input.
+const VOLATILE_ENV: [&[u8]; 30] = [
+    b"_",
+    b"PWD",
+    b"OLDPWD",
+    b"SHLVL",
+    b"COLUMNS",
+    b"LINES",
+    b"WINDOWID",
+    b"WINDOW",
+    b"STY",
+    b"TMUX",
+    b"TMUX_PANE",
+    b"TERM_SESSION_ID",
+    b"ITERM_SESSION_ID",
+    b"KITTY_WINDOW_ID",
+    b"KITTY_PID",
+    b"KITTY_LISTEN_ON",
+    b"WEZTERM_PANE",
+    b"WEZTERM_UNIX_SOCKET",
+    b"ALACRITTY_WINDOW_ID",
+    b"ALACRITTY_SOCKET",
+    b"WT_SESSION",
+    b"VTE_VERSION",
+    b"GPG_TTY",
+    b"SSH_TTY",
+    b"SSH_CLIENT",
+    b"SSH_CONNECTION",
+    b"SSH_AUTH_SOCK",
+    b"XDG_SESSION_ID",
+    b"INVOCATION_ID",
+    b"JOURNAL_STREAM",
+];
 /// Where the cache is and whether it explains itself say nothing of a result.
 const UNTRACKED_ENV: [&[u8]; 2] = [b"BUN_TEST_CACHE_DIR", b"BUN_DEBUG_TEST_CACHE"];
 
@@ -162,20 +230,40 @@ fn cache_dir() -> Option<Path> {
 }
 
 /// Every field is prefixed with its length, so no two lists of fields hash the same bytes.
-struct KeyHasher(SHA256);
+///
+/// `part` hashes the same fields again, from the last `take_part` on: which part of a key differs from the key
+/// that a file last passed under is what `BUN_DEBUG_TEST_CACHE` says of a miss (`KeyParts`).
+struct KeyHasher {
+    all: SHA256,
+    part: SHA256,
+}
 
 impl KeyHasher {
     fn new() -> Self {
-        Self(SHA256::init())
+        Self {
+            all: SHA256::init(),
+            part: SHA256::init(),
+        }
     }
 
     fn count(&mut self, n: u64) {
-        self.0.update(&n.to_le_bytes());
+        self.all.update(&n.to_le_bytes());
+        self.part.update(&n.to_le_bytes());
     }
 
     fn field(&mut self, bytes: &[u8]) {
         self.count(bytes.len() as u64);
-        self.0.update(bytes);
+        self.all.update(bytes);
+        self.part.update(bytes);
+    }
+
+    /// The hash of what was hashed since the last call, cut to what tells two versions of a part apart.
+    fn take_part(&mut self) -> PartHash {
+        let mut hash: Key = [0; SHA256::DIGEST];
+        core::mem::replace(&mut self.part, SHA256::init()).r#final(&mut hash);
+        let mut short = PartHash::default();
+        short.copy_from_slice(&hash[..size_of::<PartHash>()]);
+        short
     }
 
     /// A file that is not there is not an empty one.
@@ -194,8 +282,28 @@ impl KeyHasher {
 
     fn finish(mut self) -> Key {
         let mut key: Key = [0; SHA256::DIGEST];
-        self.0.r#final(&mut key);
+        self.all.r#final(&mut key);
         key
+    }
+}
+
+type PartHash = [u8; 8];
+
+/// One part of a key, for `KeyParts`: what it is called, and the files that are hashed in it, relative to the
+/// working directory.
+struct Part {
+    label: Box<[u8]>,
+    hash: PartHash,
+    files: Vec<ConfigFile>,
+}
+
+impl Part {
+    fn new(label: impl AsRef<[u8]>, hasher: &mut KeyHasher, files: Vec<ConfigFile>) -> Part {
+        Part {
+            label: label.as_ref().into(),
+            hash: hasher.take_part(),
+            files,
+        }
     }
 }
 
@@ -361,6 +469,7 @@ fn is_tracked_env(name: &[u8], cache_env: &[Box<[u8]>]) -> bool {
         return false;
     }
     TRACKED_ENV.contains(&name)
+        || TRACKED_NATIVE_ENV.contains(&name)
         || (TRACKED_ENV_PREFIXES.iter()).any(|prefix| name.starts_with(prefix))
         || (cache_env.iter()).any(|glob| bun_glob::r#match(glob, name).matches())
 }
@@ -370,6 +479,7 @@ struct RunKey {
     key: Key,
     /// Without one, nothing says which version of a package a file imports.
     has_lockfile: bool,
+    parts: Vec<Part>,
 }
 
 fn global_key(
@@ -379,6 +489,7 @@ fn global_key(
     preloads: &[Box<[u8]>],
 ) -> Result<RunKey, Uncacheable> {
     let mut hasher = KeyHasher::new();
+    let mut parts = Vec::new();
     hasher.field(KEY_FORMAT);
     hasher.field(Global::package_json_version_with_revision.as_bytes());
     hasher.field(env::OS.npm_name().as_bytes());
@@ -393,6 +504,7 @@ fn global_key(
         hasher.count(mtime.sec as u64);
         hasher.count(mtime.nsec as u64);
     }
+    parts.push(Part::new("the build of Bun", &mut hasher, Vec::new()));
     let top_level_dir = inputs.top_level_dir;
     // A seed is drawn for every run. Without `--randomize` only `describe.shuffle` reads it, and
     // with the seed in the key no run would have the key of another.
@@ -411,6 +523,7 @@ fn global_key(
         previous = flag;
     }
     hasher.end();
+    parts.push(Part::new("flags", &mut hasher, Vec::new()));
 
     let cwd = (ctx.args.absolute_working_dir.as_deref()).unwrap_or(top_level_dir);
     let project_bunfig = match &ctx.test_options.config_file {
@@ -424,6 +537,7 @@ fn global_key(
         None => None,
     };
     hasher.file(b".bunfig.toml", user_bunfig.as_ref());
+    parts.push(Part::new("bunfig.toml", &mut hasher, Vec::new()));
 
     let lockfiles = inputs.lockfiles()?;
     for (name, hash) in &lockfiles {
@@ -431,13 +545,19 @@ fn global_key(
     }
     hasher.end();
     let has_lockfile = !lockfiles.is_empty();
+    let named = (lockfiles.iter()).map(|(name, hash)| (Box::from(*name), Some(*hash)));
+    parts.push(Part::new("lockfile", &mut hasher, named.collect()));
 
     if let Some(tsconfig) = &ctx.args.tsconfig_override {
-        for (path, hash) in inputs.tsconfig_override(tsconfig)? {
-            hasher.file(&path, hash.as_ref());
+        let chain = inputs.tsconfig_override(tsconfig)?;
+        for (path, hash) in &chain {
+            hasher.file(path, hash.as_ref());
         }
+        hasher.end();
+        parts.push(Part::new("--tsconfig-override", &mut hasher, chain));
+    } else {
+        hasher.end();
     }
-    hasher.end();
 
     for (name, file) in ctx.preloads.iter().zip(preloads) {
         if !bun_paths::is_absolute(file) {
@@ -456,13 +576,30 @@ fn global_key(
         let deps = file_deps(scan, top_level_dir, file)?;
         deps.require_lockfile(has_lockfile)?;
         let configs = inputs.config_files(&deps.dirs)?;
-        hash_deps(&mut hasher, &deps, &configs);
+        // What is before a preload in the key is in a part of its own.
+        hasher.take_part();
+        let hash = hash_deps(&mut hasher, &deps, &configs);
+        let modules = (deps.modules.into_iter()).map(|(path, hash)| (path, Some(hash)));
+        let label = [b"preload ", &**name].concat();
+        parts.push(Part {
+            label: label.clone().into(),
+            hash,
+            files: modules.collect(),
+        });
+        parts.push(Part::new(
+            [&label, &b" configuration"[..]].concat(),
+            &mut hasher,
+            configs,
+        ));
     }
     hasher.end();
 
+    let mut env_file_states = Vec::new();
     for name in bun_dotenv::Loader::default_file_names() {
         let path = Path::from_parts(&[cwd, name]);
-        hasher.file(name, inputs.file(&path)?.as_ref());
+        let hash = inputs.file(&path)?;
+        hasher.file(name, hash.as_ref());
+        env_file_states.push((inputs.relative(&path), hash));
     }
     // The variables of the process and of the `.env` files that were loaded.
     let loader: &bun_dotenv::Loader = inputs.vm.transpiler.get().env();
@@ -470,14 +607,19 @@ fn global_key(
     env_files.sort_unstable();
     for name in env_files {
         let path = Path::resolve(&[cwd, name]);
-        hasher.file(name, inputs.file(&path)?.as_ref());
+        let hash = inputs.file(&path)?;
+        hasher.file(name, hash.as_ref());
+        env_file_states.push((inputs.relative(&path), hash));
     }
     hasher.end();
+    parts.push(Part::new(".env files", &mut hasher, env_file_states));
 
-    for (path, hash) in cache_inputs(inputs, &ctx.test_options.cache_inputs)? {
-        hasher.file(&path, hash.as_ref());
+    let listed = cache_inputs(inputs, &ctx.test_options.cache_inputs)?;
+    for (path, hash) in &listed {
+        hasher.file(path, hash.as_ref());
     }
     hasher.end();
+    parts.push(Part::new("cacheInputs", &mut hasher, listed));
 
     let cache_env = &ctx.test_options.cache_env;
     let mut variables: Vec<(&[u8], &[u8])> = (loader.map.map.iter())
@@ -488,12 +630,15 @@ fn global_key(
     for (name, value) in variables {
         hasher.field(name);
         hasher.field(value);
+        let label = [b"env ", name].concat();
+        parts.push(Part::new(label, &mut hasher, Vec::new()));
     }
     hasher.end();
 
     Ok(RunKey {
         key: hasher.finish(),
         has_lockfile,
+        parts,
     })
 }
 
@@ -660,34 +805,66 @@ fn file_deps(
     Ok(deps)
 }
 
-fn hash_deps(hasher: &mut KeyHasher, deps: &FileDeps, configs: &[ConfigFile]) {
+/// Returns the part of the modules: the part of the configuration files is the next to take.
+fn hash_deps(hasher: &mut KeyHasher, deps: &FileDeps, configs: &[ConfigFile]) -> PartHash {
     hasher.field(&deps.test_file);
     hasher.count(deps.modules.len() as u64);
     for (path, hash) in &deps.modules {
         hasher.field(path);
         hasher.field(hash);
     }
+    let modules = hasher.take_part();
     for (path, hash) in configs {
         hasher.file(path, hash.as_ref());
     }
     hasher.end();
+    modules
 }
 
+/// The parts of a file's key that are its own, after those of the run: the labels of `Part`s.
+const FILE_PARTS: [&str; 3] = ["imports", "configuration", "snapshot"];
+
+/// The key, and the parts of it that are the file's own (`FILE_PARTS`). Their files are named only
+/// `with_files`: a miss is explained from them, and nothing else reads them.
 fn file_key(
     global: &RunKey,
     inputs: &mut Inputs<'_>,
     scan: &ModuleGraphScan,
     test_file: &[u8],
-) -> Result<Key, Uncacheable> {
+    with_files: bool,
+) -> Result<(Key, [Part; 3]), Uncacheable> {
     let deps = file_deps(scan, inputs.top_level_dir, test_file)?;
     deps.require_lockfile(global.has_lockfile)?;
     let configs = inputs.config_files(&deps.dirs)?;
-    let snapshot = inputs.file(&snapshot_file_path_of(test_file))?;
+    let snapshot_path = snapshot_file_path_of(test_file);
+    let snapshot = inputs.file(&snapshot_path)?;
     let mut hasher = KeyHasher::new();
     hasher.field(&global.key);
-    hash_deps(&mut hasher, &deps, &configs);
+    hasher.take_part();
+    let hash = hash_deps(&mut hasher, &deps, &configs);
+    let modules = match with_files {
+        true => (deps.modules.into_iter())
+            .map(|(path, hash)| (path, Some(hash)))
+            .collect(),
+        false => Vec::new(),
+    };
+    let imports = Part {
+        label: FILE_PARTS[0].as_bytes().into(),
+        hash,
+        files: modules,
+    };
+    let configs = match with_files {
+        true => configs,
+        false => Vec::new(),
+    };
+    let configuration = Part::new(FILE_PARTS[1], &mut hasher, configs);
     hasher.file(b"snapshot", snapshot.as_ref());
-    Ok(hasher.finish())
+    let snapshot = match with_files {
+        true => vec![(inputs.relative(&snapshot_path), snapshot)],
+        false => Vec::new(),
+    };
+    let snapshot = Part::new(FILE_PARTS[2], &mut hasher, snapshot);
+    Ok((hasher.finish(), [imports, configuration, snapshot]))
 }
 
 /// The key of the result of a file that read `inputs` while it ran, and found them as they say.
@@ -749,6 +926,173 @@ impl Input {
             InputKind::AllEnv => "the environment".into(),
         }
     }
+}
+
+/// What `BUN_DEBUG_TEST_CACHE` needs to say why a file has a key that it never had: beside the results, under
+/// names that the project, the isolation of the run and the test file give (`known_name`), there is
+/// - per test file, the parts of the key that it last passed under (`part <hash> <label>` lines), and
+/// - once, what each file that a key hashed was the last time a result was stored (`<state> <path>` lines).
+///
+/// A part whose hash differs is what changed, and the files of that part that are not what the second file says
+/// are named. The second file is one for all the test files, so a file that changed before another test file
+/// last passed is not named: the part alone is. Both are only ever read to print a line.
+const PARTS_FORMAT: &[u8] = b"bun-test-cache-parts 1";
+const FILES_FORMAT: &[u8] = b"bun-test-cache-files 1";
+/// More files than this are not remembered: those that this run did not hash go first.
+const MAX_KNOWN_FILES: usize = 50_000;
+/// How many files a line names.
+const MAX_NAMED: usize = 3;
+
+type KnownFiles = BTreeMap<Box<[u8]>, Box<[u8]>>;
+
+/// What a file that a key hashed was, as one word.
+fn known_state(hash: Option<&ContentHash>) -> Box<[u8]> {
+    match hash {
+        Some(hash) => format!("{}", bun_core::fmt::hex_lower(&hash[..8]))
+            .into_bytes()
+            .into(),
+        None => Box::from(&b"absent"[..]),
+    }
+}
+
+/// The name, in the cache directory, of what is known of `test_file`'s last key, or without one of the files
+/// of every key. Not a key: the path of the project is in it, so that two checkouts do not explain each other.
+fn known_name(mode: &[u8], test_file: Option<&[u8]>) -> Key {
+    let mut hasher = KeyHasher::new();
+    hasher.field(match test_file {
+        Some(_) => PARTS_FORMAT,
+        None => FILES_FORMAT,
+    });
+    hasher.field(FileSystem::get().top_level_dir());
+    hasher.field(mode);
+    hasher.field(test_file.unwrap_or_default());
+    hasher.finish()
+}
+
+fn encode_parts<'a>(
+    key: &Key,
+    test_file: &[u8],
+    parts: impl Iterator<Item = (&'a [u8], &'a PartHash)>,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    let _ = writeln!(out, "{}", BStr::new(PARTS_FORMAT));
+    let _ = writeln!(out, "key {}", bun_core::fmt::hex_lower(key));
+    let _ = writeln!(out, "file {}", BStr::new(test_file));
+    for (label, hash) in parts {
+        let _ = write!(out, "part {} ", bun_core::fmt::hex_lower(hash));
+        write_word(&mut out, label);
+        out.push(b'\n');
+    }
+    let _ = writeln!(out, "{}", BStr::new(ENTRY_END));
+    out
+}
+
+/// The key as it is written, and the hash of each part by its label.
+fn decode_parts(bytes: &[u8]) -> Option<(Box<[u8]>, KnownFiles)> {
+    let body = bytes.strip_suffix(b"\n")?;
+    let mut lines = strings::split(body, b"\n");
+    if lines.next()? != PARTS_FORMAT {
+        return None;
+    }
+    let key = lines.next()?.strip_prefix(b"key ")?;
+    let mut parts = KnownFiles::new();
+    let mut ended = false;
+    for line in lines {
+        if ended {
+            return None;
+        }
+        if line == ENTRY_END {
+            ended = true;
+        } else if let Some(part) = line.strip_prefix(b"part ") {
+            let (hash, label) = strings::split_once_char(part, b' ')?;
+            parts.insert(read_word(label)?, hash.into());
+        }
+    }
+    ended.then(|| (key.into(), parts))
+}
+
+fn encode_known_files(files: &KnownFiles) -> Vec<u8> {
+    let mut out = Vec::new();
+    let _ = writeln!(out, "{}", BStr::new(FILES_FORMAT));
+    for (path, state) in files {
+        out.extend_from_slice(state);
+        out.push(b' ');
+        write_word(&mut out, path);
+        out.push(b'\n');
+    }
+    let _ = writeln!(out, "{}", BStr::new(ENTRY_END));
+    out
+}
+
+/// Empty when it is not there, or cut short.
+fn decode_known_files(bytes: &[u8]) -> KnownFiles {
+    let decode = || {
+        let body = bytes.strip_suffix(b"\n")?.strip_suffix(ENTRY_END)?;
+        let mut lines = strings::split(body, b"\n");
+        if lines.next()? != FILES_FORMAT {
+            return None;
+        }
+        let mut files = KnownFiles::new();
+        for line in lines.filter(|line| !line.is_empty()) {
+            if files.len() >= MAX_KNOWN_FILES {
+                return None;
+            }
+            let (state, path) = strings::split_once_char(line, b' ')?;
+            files.insert(read_word(path)?, state.into());
+        }
+        Some(files)
+    };
+    decode().unwrap_or_default()
+}
+
+/// Which parts of a key are not what `before` says, and the files of them that are not what `known` says:
+/// `imports changed: src/a.ts, src/b.ts; flags changed`. `None`: every part is as it was.
+fn changed_parts<'a>(
+    before: &KnownFiles,
+    known: &KnownFiles,
+    parts: impl Iterator<Item = &'a Part>,
+) -> Option<String> {
+    let mut changed: Vec<String> = Vec::new();
+    let mut labels = BTreeSet::new();
+    for part in parts {
+        labels.insert(&*part.label);
+        let hash = format!("{}", bun_core::fmt::hex_lower(&part.hash));
+        if before.get(&part.label).map(|hash| &**hash) == Some(hash.as_bytes()) {
+            continue;
+        }
+        let differing = (part.files.iter())
+            .filter(|(path, hash)| known.get(path) != Some(&known_state(hash.as_ref())))
+            .filter(|_| !known.is_empty());
+        let mut names = String::new();
+        for (index, (path, _)) in differing.clone().take(MAX_NAMED).enumerate() {
+            names.push_str(if index == 0 { "" } else { ", " });
+            let _ = core::fmt::Write::write_fmt(&mut names, format_args!("{}", BStr::new(path)));
+        }
+        match differing.count().saturating_sub(MAX_NAMED) {
+            0 => {}
+            more => {
+                let _ = core::fmt::Write::write_fmt(&mut names, format_args!(" and {more} more"));
+            }
+        }
+        let label = BStr::new(&part.label);
+        let names_what_it_is = &*part.label == b"imports"
+            || (part.label.starts_with(b"preload ") && !part.label.ends_with(b" configuration"));
+        let line = match (names.is_empty(), names_what_it_is) {
+            (true, _) => format!("{label} changed"),
+            (false, true) => format!("{label} changed: {names}"),
+            (false, false) if &*part.label == b"cacheInputs" => format!("{label} {names} changed"),
+            (false, false) => format!("{names} changed"),
+        };
+        // A configuration file is above a preload and above the test file.
+        if !changed.contains(&line) {
+            changed.push(line);
+        }
+    }
+    // A part that the key had and has no more: a variable that is no longer set, a preload that is not given.
+    for label in before.keys().filter(|label| !labels.contains(&***label)) {
+        changed.push(format!("{} changed", BStr::new(label)));
+    }
+    (!changed.is_empty()).then(|| changed.join("; "))
 }
 
 /// What a test file read when it last passed, as stored under its key: `input <kind> <state> <name>` lines.
@@ -1410,6 +1754,14 @@ fn unix_seconds() -> i64 {
     bun_core::time::milli_timestamp() / 1000
 }
 
+/// In the cache directory `root`: `<entries dir>/<first byte of the key>`, and the entry in it.
+fn entry_path_in(root: &[u8], key: &Key) -> (Path, Path) {
+    let hex = format!("{}", bun_core::fmt::hex_lower(key));
+    let dir = Path::from_parts(&[root, ENTRIES_SUBDIR, &hex.as_bytes()[..2]]);
+    let entry = Path::from_parts(&[dir.as_bytes(), hex.as_bytes()]);
+    (dir, entry)
+}
+
 /// One run's view of the cache directory.
 pub(crate) struct Cache {
     /// The cache directory.
@@ -1446,6 +1798,17 @@ pub(crate) struct Cache {
     cache_env: Vec<Box<[u8]>>,
     /// By absolute path: what a file or a directory was when this run last looked, and what told it then.
     states: RefCell<HashMap<Box<[u8]>, (StatSignature, Box<[u8]>)>>,
+    /// The isolation flags of the run: results under each are explained apart (`known_name`).
+    mode: Box<[u8]>,
+    /// The parts of every key of the run, and by absolute path those of each file's own (`FILE_PARTS`).
+    run_parts: Vec<(Box<[u8]>, PartHash)>,
+    file_parts: StringHashMap<[PartHash; 3]>,
+    /// What the files that the keys hashed are now, apart from the modules of the test files. For `KnownFiles`.
+    hashed: Vec<(Box<[u8]>, Box<[u8]>)>,
+    /// The modules of the test files whose results this run has stored, and what they are.
+    stored_modules: RefCell<KnownFiles>,
+    /// With `explain`, by absolute path: which parts of a key are not those of the file's last pass.
+    changed: StringHashMap<String>,
 }
 
 impl Cache {
@@ -1496,7 +1859,22 @@ impl Cache {
             })(),
         };
 
+        let mode: Box<[u8]> = (execution_flags(ctx).iter())
+            .filter(|flag| flag.starts_with(b"--isolate") || flag.starts_with(b"--no-isolate"))
+            .flat_map(|flag| flag.iter().copied())
+            .collect();
+        // Only read to say why a file missed.
+        let known = match (explain, &dir) {
+            (true, Some(dir)) => {
+                let (_, path) = entry_path_in(dir, &known_name(&mode, None));
+                let bytes = bun_sys::File::read_from(bun_sys::Fd::cwd(), path.as_bytes());
+                Some(bytes.map_or_else(|_| KnownFiles::new(), |bytes| decode_known_files(&bytes)))
+            }
+            _ => None,
+        };
         let mut keys = StringHashMap::default();
+        let mut file_parts = StringHashMap::default();
+        let mut changed = StringHashMap::default();
         for test_file in test_files {
             let relative = relative_to_root(top_level_dir, test_file.as_bytes());
             let excluded_by = (ctx.test_options.cache_exclude.iter())
@@ -1504,7 +1882,28 @@ impl Cache {
             let key = match (&shared, excluded_by) {
                 (_, Some(glob)) => Err(format!("cacheExclude has \"{}\"", BStr::new(glob))),
                 (Ok((scan, global)), None) => {
-                    file_key(global, &mut inputs, scan, test_file.as_bytes())
+                    file_key(global, &mut inputs, scan, test_file.as_bytes(), explain).map(
+                        |(key, parts)| {
+                            let before = (known.as_ref().zip(dir.as_ref())).and_then(|(_, dir)| {
+                                let name = known_name(&mode, Some(&relative));
+                                let (_, path) = entry_path_in(dir, &name);
+                                let bytes =
+                                    bun_sys::File::read_from(bun_sys::Fd::cwd(), path.as_bytes());
+                                decode_parts(&bytes.ok()?)
+                            });
+                            let hex = format!("{}", bun_core::fmt::hex_lower(&key));
+                            if let (Some(known), Some((key_before, before))) = (&known, before)
+                                && *key_before != *hex.as_bytes()
+                                && let Some(why) =
+                                    changed_parts(&before, known, global.parts.iter().chain(&parts))
+                            {
+                                bun_core::handle_oom(changed.put(test_file.as_bytes(), why));
+                            }
+                            let hashes = parts.map(|part| part.hash);
+                            bun_core::handle_oom(file_parts.put(test_file.as_bytes(), hashes));
+                            key
+                        },
+                    )
                 }
                 (Err(why), None) => Err(why.clone()),
             };
@@ -1529,6 +1928,17 @@ impl Cache {
             Output::flush();
         }
         let project_root: Box<[u8]> = inputs.project_root.into();
+        let mut hashed: Vec<(Box<[u8]>, Box<[u8]>)> = (inputs.files.iter())
+            .map(|(path, hash)| (inputs.relative(path), known_state(hash.as_ref())))
+            .collect();
+        let mut run_parts = Vec::new();
+        if let Ok((_, global)) = &shared {
+            for part in &global.parts {
+                run_parts.push((part.label.clone(), part.hash));
+                let files = part.files.iter();
+                hashed.extend(files.map(|(path, hash)| (path.clone(), known_state(hash.as_ref()))));
+            }
+        }
         let mut watched: Vec<Box<[u8]>> = Vec::new();
         if vm.is_watcher_enabled() {
             watched.extend(inputs.files.into_keys());
@@ -1573,6 +1983,12 @@ impl Cache {
             env,
             cache_env: ctx.test_options.cache_env.clone(),
             states: RefCell::new(HashMap::new()),
+            mode,
+            run_parts,
+            file_parts,
+            hashed,
+            stored_modules: RefCell::new(KnownFiles::new()),
+            changed,
         })
     }
 
@@ -1650,7 +2066,7 @@ impl Cache {
     fn all_env_state(&self) -> Box<[u8]> {
         let mut hasher = KeyHasher::new();
         for (name, value) in &self.env {
-            if !UNTRACKED_ENV.contains(&&**name) {
+            if !UNTRACKED_ENV.contains(&&**name) && !VOLATILE_ENV.contains(&&**name) {
                 hasher.field(name);
                 hasher.field(value);
             }
@@ -1764,15 +2180,16 @@ impl Cache {
             }
         }
         inputs.sort_unstable();
+        let mut stored_modules = self.stored_modules.borrow_mut();
+        for (path, hash) in in_key {
+            stored_modules.insert(path, known_state(Some(&hash)));
+        }
         Ok(inputs)
     }
 
     /// `<entries dir>/<first byte of the key>`, and the entry in it.
     fn entry_path(&self, key: &Key) -> (Path, Path) {
-        let hex = format!("{}", bun_core::fmt::hex_lower(key));
-        let dir = Path::from_parts(&[self.entries_dir.as_bytes(), &hex.as_bytes()[..2]]);
-        let entry = Path::from_parts(&[dir.as_bytes(), hex.as_bytes()]);
-        (dir, entry)
+        entry_path_in(&self.root, key)
     }
 
     /// The stored result, and the two files that hold it. `Err`: why the file has to run, or `None` if `begin`
@@ -1781,8 +2198,13 @@ impl Cache {
         let key = self.keys.get(test_file).ok_or(None)?;
         let no_entry = || Some(String::from("no entry"));
         let (_, record_path) = self.entry_path(key);
-        let bytes = bun_sys::File::read_from(bun_sys::Fd::cwd(), record_path.as_bytes())
-            .map_err(|_| no_entry())?;
+        let bytes =
+            bun_sys::File::read_from(bun_sys::Fd::cwd(), record_path.as_bytes()).map_err(|_| {
+                match self.changed.get(test_file) {
+                    Some(changed) => Some(format!("no entry: {changed}")),
+                    None => no_entry(),
+                }
+            })?;
         let mut inputs = decode_record(&bytes, key)
             .ok_or_else(|| Some(String::from("the list of what it read is not valid")))?;
         // What the list says is what was found when it was written: what is found now names the result.
@@ -1813,15 +2235,65 @@ impl Cache {
     }
 
     /// Says that a file of the cache is in use, for `trim`. Most hits write nothing.
-    fn touch(path: &Path) {
+    /// Whether it was time to.
+    fn touch(path: &Path) -> bool {
         let Ok(stat) = bun_sys::stat(path) else {
-            return;
+            return false;
         };
         let now = unix_seconds();
-        if now - bun_sys::stat_mtime(&stat).sec >= TOUCH_INTERVAL_SECONDS {
+        let is_due = now - bun_sys::stat_mtime(&stat).sec >= TOUCH_INTERVAL_SECONDS;
+        if is_due {
             let now = bun_sys::TimeLike { sec: now, nsec: 0 };
             let _ = bun_sys::utimens(path, now, now);
         }
+        is_due
+    }
+
+    /// Where the parts of `test_file`'s last key are, `test_file` relative to the working directory, or without
+    /// one where the files of every key are.
+    fn known_path(&self, test_file: Option<&[u8]>) -> (Key, Path) {
+        let name = known_name(&self.mode, test_file);
+        let (_, path) = self.entry_path(&name);
+        (name, path)
+    }
+
+    /// Writes what the files of the keys of the results that this run stored are, for the run that asks why a
+    /// key is new. After the last file, and before `trim`.
+    #[optimize(size)]
+    pub(crate) fn remember_files(&self) {
+        let stored = self.stored_modules.take();
+        let (name, path) = self.known_path(None);
+        if stored.is_empty() {
+            // In use as long as the results are.
+            if bun_sys::stat(&path).is_ok_and(|stat| {
+                unix_seconds() - bun_sys::stat_mtime(&stat).sec >= TRIM_INTERVAL_SECONDS
+            }) {
+                let now = bun_sys::TimeLike {
+                    sec: unix_seconds(),
+                    nsec: 0,
+                };
+                let _ = bun_sys::utimens(&path, now, now);
+            }
+            return;
+        }
+        if self.cannot_store.get() {
+            return;
+        }
+        let mut now: KnownFiles = stored;
+        now.extend(self.hashed.iter().cloned());
+        if now.len() > MAX_KNOWN_FILES {
+            return;
+        }
+        let before = (bun_sys::File::read_from(bun_sys::Fd::cwd(), path.as_bytes()).ok())
+            .map(|bytes| decode_known_files(&bytes))
+            .unwrap_or_default();
+        for (path, state) in before {
+            if now.len() >= MAX_KNOWN_FILES {
+                break;
+            }
+            now.entry(path).or_insert(state);
+        }
+        let _ = self.write(&name, &encode_known_files(&now));
     }
 
     /// Counts the files whose result is stored as if they had run, prints a line for each, and returns the
@@ -1846,7 +2318,12 @@ impl Cache {
             });
             let entry = match found {
                 Ok((entry, paths)) => {
-                    paths.iter().for_each(Self::touch);
+                    let [list, result] = &paths;
+                    Self::touch(result);
+                    if Self::touch(list) {
+                        let relative = relative_to_root(top_level_dir, test_file.as_bytes());
+                        Self::touch(&self.known_path(Some(&relative)).1);
+                    }
                     entry
                 }
                 Err(why) => {
@@ -2074,6 +2551,12 @@ impl Cache {
             .and_then(|()| self.write(key, &encode_record(key, &relative, &inputs)));
         match written {
             Ok(()) => {
+                if let Some(own) = self.file_parts.get(test_file) {
+                    let own = FILE_PARTS.iter().map(|label| label.as_bytes()).zip(own);
+                    let of_run = (self.run_parts.iter()).map(|(label, hash)| (&**label, hash));
+                    let parts = encode_parts(key, &relative, of_run.chain(own));
+                    let _ = self.write(&self.known_path(Some(&relative)).0, &parts);
+                }
                 if self.explain {
                     explain_line(format_args!("cache store {}", BStr::new(&relative)));
                     Output::flush();
@@ -2200,7 +2683,7 @@ fn sweep(root: &[u8], unused_since: Option<i64>) -> u32 {
                 // A result has a list beside it, under the key of its test file: one is counted.
                 let is_result = !name.ends_with(TMP_SUFFIX)
                     && bun_sys::File::read_from(bun_sys::Fd::cwd(), entry.as_bytes())
-                        .is_ok_and(|text| !text.starts_with(RECORD_FORMAT));
+                        .is_ok_and(|text| text.starts_with(ENTRY_FORMAT_NAME));
                 if bun_sys::unlink(&entry).is_ok() {
                     removed += u32::from(is_result);
                 }

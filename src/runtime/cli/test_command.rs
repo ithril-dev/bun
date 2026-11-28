@@ -2295,6 +2295,9 @@ impl CommandLineReporter {
     /// Prints that `--bail` hit its failure count, then exits with code 1. Tears down the VM the same way `exec` does.
     /// A `--parallel` worker never gets here: its `jest.bail` is 0, and the coordinator counts the failures.
     pub(crate) fn bail_out(&self, vm: &VirtualMachine) -> ! {
+        if let Some(cache) = self.cache.get() {
+            cache.remember_files();
+        }
         self.print_summary();
         pretty_error!(
             "\nBailed out after {} failure{}<r>\n",
@@ -3280,6 +3283,7 @@ impl TestCommand {
                 }
             }
             if let Some(cache) = reporter.cache.get() {
+                cache.remember_files();
                 cache.trim();
             }
         }

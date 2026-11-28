@@ -14,6 +14,7 @@ use bun_paths::Path;
 
 static RECORDING: AtomicBool = AtomicBool::new(false);
 static WRAPS_ENV: AtomicBool = AtomicBool::new(false);
+static ENV_IS_BUNS: AtomicBool = AtomicBool::new(false);
 
 /// How a path was used. The greater one says more of the file, and is the one kept.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -146,10 +147,16 @@ pub fn file_at(dir: Fd, path: &[u8], kind: Kind) {
     }
 }
 
+/// While `is_buns`, what is read of `process.env` is read by Bun itself and is not recorded: between two test
+/// files that share a global, the runner lists the variables to put back the ones that a file changed.
+pub fn env_is_read_by_bun(is_buns: bool) {
+    ENV_IS_BUNS.store(is_buns, Ordering::Relaxed);
+}
+
 /// `None`: the variables were listed.
 #[inline]
 pub fn env(name: Option<&[u8]>) {
-    if is_recording() {
+    if is_recording() && !ENV_IS_BUNS.load(Ordering::Relaxed) {
         record_env(name);
     }
 }
