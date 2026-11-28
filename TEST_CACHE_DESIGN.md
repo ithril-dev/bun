@@ -1,8 +1,8 @@
 # `bun test --cache`: Go-style test result cache
 
-Status: all five phases are implemented. Flags, cache directory, scan and keys (1); clean passes stored and replayed (2); the key covers every input that can be known before a file runs, and a file whose inputs cannot all be named is never cached (3); `--parallel`, `--watch`, `--shard`, `--changed`, JUnit, trim and `bun test --clear-cache` (4); what a test file reads while it runs (files, directory listings, environment variables) is recorded, stored with the result and checked before the result is used, Go's `testlog` model (5, §7). Formats: key `v4`, directory `v3/`, entry format 3, input list format 1. What is still not an input is in §9 (R10) and in the user docs. Linux only was run; Windows and macOS compile (`rust:check-all`) and are untested. Branch `test-cache`.
+Status: all five phases are implemented. Flags, cache directory, scan and keys (1); clean passes stored and replayed (2); the key covers every input that can be known before a file runs, and a file whose inputs cannot all be named is never cached (3); `--parallel`, `--watch`, `--shard`, `--changed`, JUnit, trim and `bun test --clear-cache` (4); what a test file reads while it runs (files, directory listings, environment variables) is recorded, stored with the result and checked before the result is used, Go's `testlog` model (5, §7). After phase 5: the variables that Bun's native clients read are in every key, a miss on a new key says which part of the key changed (§5.5), and `--isolate=modules` no longer makes every file depend on the whole environment (§7, "After phase 5"). Formats: key `v5`, directory `v3/`, entry format 3, input list format 1, key-parts format 1, known-files format 1. What is still not an input is in §9 (R10) and in the user docs. A phase 6 is proposed and not implemented (§7). Linux only was run; Windows and macOS compile (`rust:check-all`) and are untested. Branch `test-cache`.
 
-Code references were last checked against the tree at the merge with upstream main `6d8b00cba6` (Rust nightly 2026-11-14, `bun_test_schedule`, the rewritten `--parallel` coordinator).
+Code references were last checked against the tree at the merge with upstream main `6d8b00cba6` (Rust nightly 2026-11-14, `bun_test_schedule`, the rewritten `--parallel` coordinator). A later merge (upstream `c43e176916`) built without changes to this code; on that build `test-cache.test.ts` passed (153) and `test-cache-inputs.test.ts` passed but for one test that ran into its 5 s limit while the machine was busy (the 3,000-inputs test, which passed in every later run).
 
 ## 1. Goal and model
 
@@ -73,10 +73,10 @@ skip and todo: a file with `test.skip` / `test.todo` tests is still cached when 
 | `bun test --no-cache` | Turn it off, even if bunfig turns it on. Wins over everything. |
 | `[test] cache = true` | Turn it on from bunfig. Applies only if neither flag was given. |
 | `BUN_TEST_CACHE_DIR=<dir>` | Cache root. `""` or `0` turns caching off, the same convention as `BUN_RUNTIME_TRANSPILER_CACHE_PATH`. |
-| `[test] cacheEnv = ["DATABASE_URL", "FEATURE_*"]` | Extra env vars that join the key, by name or glob (`bun_glob`), on top of the built-in list (§4.5). Since phase 5 only needed for variables that are not read through `process.env`. |
+| `[test] cacheEnv = ["SERVICE_REGION", "FEATURE_*"]` | Extra env vars that join the key, by name or glob (`bun_glob`), on top of the built-in list (§4.5). Since phase 5 only needed for variables that are not read through `process.env`. |
 | `[test] cacheInputs = ["drizzle/**/*.sql", "fixtures"]` | Files, directories or globs, relative to the working directory, whose contents are in the key of every test file (§7, phase 5). |
 | `[test] cacheExclude = ["**/*.integration.test.ts"]` | Globs of test files that always run and are never stored. |
-| `BUN_DEBUG_TEST_CACHE=1` (testing/debugging hook, all builds) | With caching on, print to stderr `cache dir <dir>`, one `cache key <relative path> <hex or ->` line per test file, and why each file did what it did: `cache skip <path> (<why it has no key>)`, `cache hit <path>`, `cache miss <path> (no entry \| <input> changed \| env <NAME> changed \| the environment changed \| the list of what it read is not valid \| the entry is not valid \| the run would count too many tests)`, `cache store <path>`, `cache nostore <path> (<why>)`; `cache trim <entries removed>` when the run trimmed (§5.4); or, when a flag bypasses the cache (§6), only `cache bypass <flag>`. Nothing is printed when caching is off, and normal output is unchanged. |
+| `BUN_DEBUG_TEST_CACHE=1` (testing/debugging hook, all builds) | With caching on, print to stderr `cache dir <dir>`, one `cache key <relative path> <hex or ->` line per test file, and why each file did what it did: `cache skip <path> (<why it has no key>)`, `cache hit <path>`, `cache miss <path> (no entry \| no entry: <which parts of the key changed, §5.5> \| <input> changed \| env <NAME> changed \| the environment changed \| the list of what it read is not valid \| the entry is not valid \| the run would count too many tests)`, `cache store <path>`, `cache nostore <path> (<why>)`; `cache trim <entries removed>` when the run trimmed (§5.4); or, when a flag bypasses the cache (§6), only `cache bypass <flag>`. Nothing is printed when caching is off, and normal output is unchanged. |
 | `bun test --clear-cache` | Remove every stored result and exit 0 without running a test, like `go clean -testcache` and Jest's `--clearCache`. Works with or without `--cache`. Prints `Removed N cached test results from <dir>`. |
 
 `TestOptions` has `cache: Option<bool>` (CLI sets `Some`, bunfig fills only `None`), `cache_env`, `cache_inputs`, `cache_exclude`, `clear_cache`, `test_worker_records` and `test_worker_inputs`. A `--parallel` worker ignores `cache`: only the coordinator touches the cache. The coordinator starts its workers with the internal flags `--test-worker-records` and `--test-worker-inputs <project root>` when it has a cache, so that every `TestDone` frame carries the structured result of the test (§5.2) and every `FileDone` what the file read (§7, phase 5).
@@ -99,7 +99,7 @@ Ran 13 tests across 3 files (2 cached). [40.00ms]
 
 The line is `<path relative to the project> (cached) N pass[, N skip][, N todo]`, with `(cached)` dim and the counts in the colours of the summary. All cached files are listed first, in the order of the run, before the files that run: the lookup happens before the first file is loaded, so the first and last files that *run* get the `beforeAll` / `afterAll` hooks of the preloads, and when every file is cached no preload is loaded at all. `(N cached)` is dim and absent when nothing was cached, so output without hits is byte-identical to a run without `--cache`.
 
-`--dots` and `--only-failures` print nothing for cached files (decided again in phase 4: a dot per test of a file that did not run would say that something ran).
+`--dots` and `--only-failures` print nothing for cached files (decided again in phase 4: a dot per test of a file that did not run would say that something ran). Bun turns `--only-failures` on by itself when it runs under an AI coding agent (`Output::is_ai_agent()`: `AGENT=1`, or the variable that such an agent sets), so there a run prints no line per cached file, with or without `--parallel`, and only `(N cached)` in the summary. That, and not `--parallel`, is why such a run shows no lines: `replay_hits` runs before the coordinator and prints the same block in both modes (tested).
 
 With more than 20 passes the summary repeats the lines of skipped/todo tests ("N tests skipped:"). For a cached file those lines are written again from its stored test records (`CommandLineReporter::repeat_cached_test`, which shares `write_test_title` with `print_test_line`), so the lists are as long as the counts say.
 
@@ -158,10 +158,12 @@ Not detected by the scan: `import.meta.resolve()`, `Bun.resolveSync()`, `createR
 Hashing every variable would make the cache useless across shells and CI jobs; hashing none is unsafe. So:
 
 - **Always tracked:** `NODE_ENV`, `TZ`, `CI`, `LANG`, `LC_*`, `FORCE_COLOR`, `NO_COLOR`, `NODE_*` (`NODE_PATH`, `NODE_OPTIONS`, …) and `BUN_*`, except `BUN_TEST_CACHE_DIR` and `BUN_DEBUG_TEST_CACHE`, which say where the cache is and not what a test does.
+- **Always tracked, because Bun reads them natively** (decided by the owner after phase 5; `TRACKED_NATIVE_ENV`, exact names): `REDIS_URL`, `VALKEY_URL` (`valkey::Origin::url_from_env`); `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_SESSION_TOKEN`, `S3_REGION`, `S3_ENDPOINT`, `S3_BUCKET` and the same six with `AWS_` (`Loader::get_s3_credentials`); `http_proxy`, `https_proxy`, `all_proxy`, `no_proxy` and their upper-case forms (`Loader::scheme_proxy`, `all_proxy`, `no_proxy_list`); `SSL_CERT_FILE`, `SSL_CERT_DIR` (`bun_core::env_var`). These reads go to the loader's map or to the process environment and pass no hook, so a file's own list cannot have them. There is no table in the source that lists what native code reads: the names are copied from those functions, and the comment on the constant names them. Exact names rather than `AWS_*`: an `AWS_PROFILE` or a credential-helper variable that Bun does not read would only cost hits. A rotating `AWS_SESSION_TOKEN` does cost every hit; a suite that sets one and does not use `Bun.s3` has no way to opt out (open question).
+- **Not in that list: the variables of `Bun.sql` / `Bun.SQL`.** In this tree the options of a SQL client are worked out in JavaScript (`src/js/internal/sql/options.ts`) from `Bun.env`, which is the recording proxy under `--cache`. So `DATABASE_URL`, `POSTGRES_URL`, `PG*`, `MYSQL_*`, `MARIADB_*`, `TLS_*_DATABASE_URL`, `USER` and the others are inputs of exactly the test files that make a client, by name, like any `process.env` read (tested: a change to `DATABASE_URL` or `PGPORT` runs the file that calls `new Bun.SQL()` and not the one beside it). Putting them in every key as well would only make every file miss when one changes.
 - **User list:** `[test] cacheEnv`, names or globs.
 - **Values come from the loader's map** (`vm.transpiler.env`), i.e. the process environment after the `.env` files were applied, so a tracked variable set in `.env` counts with its effective value. A variable that is unset differs from one set to `""`.
 - **`.env` files:** all eight names Bun can auto-load (`.env`, `.env.local`, `.env.{development,production,test}`, `.env.{…}.local`) are hashed, present or absent, whatever `NODE_ENV` is, plus every `--env-file` (`Loader::custom_file_names`). This is a superset of what one run loads: a file that appears is seen without re-deriving the loader's rules, at the price of a miss when an unused `.env.production` changes. A variable defined in a `.env` file is therefore tracked through the file even if its name is not in the list.
-- **Since phase 5** a variable that a test, or a module it loads, looks up through `process.env`, `Bun.env` or `import.meta.env` is an input of that file without being listed (§7). `cacheEnv` remains for variables that are read some other way: by Bun's native clients (`Bun.sql`, `Bun.redis`, `Bun.s3`, the proxy variables of `fetch`), which read the loader's map directly, by a child process, or by an addon.
+- **Since phase 5** a variable that a test, or a module it loads, looks up through `process.env`, `Bun.env` or `import.meta.env` is an input of that file without being listed (§7). `cacheEnv` remains for variables that are read some other way: by a child process, by an addon, or by native code of Bun that is not on the list above.
 
 ### 4.6 Configuration files
 
@@ -220,6 +222,8 @@ The cache is user-global and shared by worktrees, like `GOCACHE`. Keys hold no a
     trim.txt                 # unix seconds of the last trim
     <hh>/<file_key_hex>      # what the file read when it last passed (the list); hh = first 2 hex chars
     <hh>/<result_key_hex>    # one result per (file key, state of what the list names)
+    <hh>/<parts_name_hex>    # per test file: the parts of the key it last passed under (§5.5)
+    <hh>/<files_name_hex>    # one: what the files of the keys were at the last store (§5.5)
   v1/, v2/                   # files of earlier formats: never read, removed by the trim
 ```
 
@@ -281,6 +285,37 @@ end
 - After the files of a run have run, `Cache::trim`: if `v2/trim.txt` is missing, unreadable, or says a time more than 24 hours ago (`TRIM_INTERVAL_SECONDS`), write the current time to it first (so that runs starting meanwhile skip the work), then remove every entry whose mtime is more than 5 days old (`UNUSED_SECONDS`). Nothing happens when the directory does not exist (nothing was ever stored), and a run that bails out (`--bail`) does not trim.
 - The walk (`sweep`) is one `readdir` of the root, of each `v<digits>` directory in it and of each two-hex-digit directory in those, and one `stat` per entry. It only ever unlinks files whose name is 64 lower-case hex digits, optionally followed by `.<anything>.tmp`. Whatever else is in the directory stays. Entries of earlier formats (`v1/`) are never touched by a hit, so they go five days after the upgrade.
 - `bun test --clear-cache` (`TestCache::clear`) is the same walk without the age test, followed by `rmdir` of the directories it emptied, `trim.txt`, `README` and the root itself if nothing else is in it. It never removes a directory recursively: `BUN_TEST_CACHE_DIR` may point anywhere.
+
+### 5.5 Why a key is new (after phase 5)
+
+A miss whose *key* differs used to say `(no entry)`: a key is a hash, and nothing on disk said what the key of the last pass was made of. Now two more kinds of file are written beside the results, read only when `BUN_DEBUG_TEST_CACHE` is set:
+
+```
+bun-test-cache-parts 1                 bun-test-cache-files 1
+key <file_key_hex>                     1f0c9a…(16 hex) src/a.ts
+file src/a.test.ts                     absent .env.local
+part <16 hex> the%20build%20of%20Bun   77aa01… package.json
+part <16 hex> flags                    …
+part <16 hex> bunfig.toml              end
+part <16 hex> lockfile
+part <16 hex> preload%20./setup.ts
+part <16 hex> preload%20./setup.ts%20configuration
+part <16 hex> .env%20files
+part <16 hex> cacheInputs
+part <16 hex> env%20TZ
+part <16 hex> imports
+part <16 hex> configuration
+part <16 hex> snapshot
+end
+```
+
+- **Parts** (`Part`, `KeyHasher::take_part`): while a key is hashed, a second SHA-256 hashes the same fields and is cut off at each boundary, so a part's hash costs no second read of anything. Parts of the run: the build (version, OS, architecture, the executable in a debug build), the flags, the two bunfig files, the lockfiles, the `--tsconfig-override` chain, two per preload (its closure; the configuration files above the closure), the `.env` files, `cacheInputs`, one per tracked variable that is set. Parts of the file: its import closure, the configuration files above it, its snapshot file. A dozen lines plus the variables: about 1 KB per test file, written with each store (a third small file beside the list and the result).
+- **Known files** (`KnownFiles`): one file per (project, isolation mode), `<16 hex of the content hash or "absent"> <path>` for every file that a key hashed. Written once at the end of a run that stored something (`Cache::remember_files`, also before a `--bail` exit): the modules of the test files *that were stored in this run*, every module of the preloads, and every other file that the run's keys hashed; merged over what was there. Capped at 50,000 paths (`MAX_KNOWN_FILES`; over it, paths that this run did not hash are dropped first, and a run that alone hashes more writes nothing).
+- **The explanation** (`changed_parts`, computed in `Cache::begin` when the debug variable is set): for a file whose key is not the one in its parts file, each part whose hash differs is named, and with it up to three (`MAX_NAMED`) of the part's files whose state is not the one in the known-files file, then `and N more`: `cache miss a.test.ts (no entry: imports changed: src/x.ts)`, `(no entry: package.json changed)`, `(no entry: bun.lock changed)`, `(no entry: preload ./setup.ts changed: src/db.ts, src/env.ts, src/log.ts and 2 more)`, `(no entry: cacheInputs drizzle/0003.sql changed)`, `(no entry: flags changed; env TZ changed)`. A part that the old key had and the new one lacks (a variable that is no longer set, a preload no longer given) is named too. Plain `(no entry)` is left for a file with no parts file (it never passed in this project and mode) and for a key that did not change (the result is gone, or was stored for other states of what the file read).
+- **Why not the module list per test file.** That is the static half of the dependency record, which §7 decided not to write: 500 test files with 2,000-module closures are a million lines per cold run. One table for all test files costs one line per module of the project. The price is precision in one case: the table says what a file was when *some* test file was last stored with it, not when *this* one was. If `src/x.ts` changes and a run stores only `b.test.ts` (the others were not selected, or failed), the next miss of `a.test.ts` says `imports changed` without the name, because the table already has the new `src/x.ts` (tested). It never names a file that did not change. The same holds, more coarsely, for configuration and snapshot files: those are written for every file of the run, stored or not. An import that was *removed* is not in the new closure and is not named either.
+- **Names.** Both files are named `SHA-256(format line, absolute path of the working directory, the isolation flags, test file path or nothing)` and live in the same two-hex directories as lists and results, so `trim`, `--clear-cache` and the atomic write needed no new code path (`sweep` now counts as results only files whose first line begins `bun-test-cache-entry `). The absolute path is in the *name* only, never in a key: two checkouts share results as before and do not explain each other's misses. The isolation flags are in the name so that alternating `bun test --cache` and `bun test --cache --parallel` runs each compare with their own last pass instead of always saying `flags changed`.
+- **Kept alive:** a parts file is touched when the hit of its test file touches the list (§5.4), the known-files file once a day by a run that stores nothing. Either can be trimmed or lost in a race between two runs (read, merge, rename: the last writer wins); the cost is a less specific line.
+- **Cost on the normal path:** hashing each key field twice (the fields are names and 32-byte hashes, not file contents), one more small write per stored file, and one read and one write of the known-files file per run that stores. Nothing is read for it unless the debug variable is set. Not measured separately; the release numbers of §7 were not taken again.
 
 ## 6. Interactions
 
@@ -415,7 +450,7 @@ The hooks are where a JS API names a path, not in `bun_sys::open` / `stat`. The 
 | `read` | `file:<SHA-256 of the bytes>`, `dir:<SHA-256 of the sorted names>`, `absent`, or `other` (a FIFO, socket or device is not read) |
 | `stat` | `size:<bytes>`, `dir`, `absent`, `other` |
 | `env` | `set:<SHA-256 of the value>` or `unset`. The value is never written: a cache directory may be shared |
-| `allenv` | `set:<SHA-256 of every name and value>`, without `BUN_TEST_CACHE_DIR` and `BUN_DEBUG_TEST_CACHE` |
+| `allenv` | `set:<SHA-256 of every name and value>`, without `BUN_TEST_CACHE_DIR`, `BUN_DEBUG_TEST_CACHE` and the variables of the shell session (`VOLATILE_ENV`, below) |
 
 Left out of a file's list: modules that are in its static closure or in a preload's (the key has them), variables that are in every key (§4.5), and what is outside the project root (a worker's list is filtered again by the coordinator). Environment values come from a copy of the loader's map taken in `Cache::begin`, before a test can assign to `process.env`.
 
@@ -486,7 +521,7 @@ Without `--isolate`, with `--isolate=modules` and with `--parallel --no-isolate`
 | more than 10,000 inputs | **not stored** | bound on the cost of a lookup |
 | Network, databases, Redis, S3 | not tracked, documented | as Go; most integration suites talk to a local server. `cacheInputs` and `cacheExclude` are the way out |
 | Clock, randomness | not tracked, documented | as Go |
-| Variables read natively (`Bun.sql`, `Bun.redis`, `Bun.s3`, `fetch` proxies) | not tracked, documented; `cacheEnv` | they read the loader's map, not `process.env` |
+| Variables read natively (`Bun.redis`, `Bun.s3`, `fetch` proxies, TLS certificate paths) | in every key since the change after phase 5 (§4.5) | they read the loader's map, not `process.env`. `Bun.sql` reads `Bun.env` and is recorded per file |
 | N-API addons, `bun:ffi` | not tracked, documented | foreign code |
 | `import.meta.resolve()`, `Bun.resolveSync()`, plugins, `mock.module(computed)` | not tracked, documented | resolution probes are not recorded |
 | `mtime` of a file | not tracked, documented | not portable between checkouts |
@@ -517,6 +552,36 @@ The list at `<file_key>` is the run-time half of the dependency record of §4.4:
 - The recorder is not inherited by a child that is Bun; files with a computed `import()` stay uncacheable; no in-file opt-out; `--changed` and `--since-last-run` do not read the lists (§10).
 - The test fixtures of this repository's own suites (`test/node_modules`) are not installed in this worktree: `test/js/bun/glob/scan.test.ts` and `test/js/node/process/process.test.js` could not be loaded, before or after the change.
 - `process.env` as a `Proxy` was tested for the behaviours in "process.env behaves as it does without the cache" only (R15).
+
+#### After phase 5: `--isolate=modules`, and the variables of a shell session
+
+- **Bug: with `--isolate=modules` every file depended on the whole environment.** In that mode the files share one global, and before each file `VirtualMachine::enter_module_graph_for_test_isolation` calls `restoreGlobals()` (`src/js/internal/test/globals.ts`), which on its first call takes a snapshot of `process.env` with `Object.getOwnPropertyNames(process.env)` and on later calls lists it again and reads every variable to put back what a file changed. Under `--cache` `process.env` is the recording proxy, so the `ownKeys` trap recorded "the variables were listed" for every file. Fix: `bun_sys::test_inputs::env_is_read_by_bun(true)` around that one call; `test_inputs::env` records nothing while it is set. The flag is process-wide, so a `Worker` that reads its own copy of the environment during those microseconds is not recorded; its copy was made by listing the parent's, which already is. Tested in four modes: trivial files have empty lists and hit when unrelated variables change, and a file that does list the variables under `--isolate=modules` still depends on all of them.
+- **Decided: the variables that a shell or terminal sets per session are not part of "the whole environment"** (`VOLATILE_ENV`): `_`, `PWD`, `OLDPWD`, `SHLVL`, `COLUMNS`, `LINES`, `WINDOWID`, `WINDOW`, `STY`, `TMUX`, `TMUX_PANE`, `TERM_SESSION_ID`, `ITERM_SESSION_ID`, `KITTY_WINDOW_ID`, `KITTY_PID`, `KITTY_LISTEN_ON`, `WEZTERM_PANE`, `WEZTERM_UNIX_SOCKET`, `ALACRITTY_WINDOW_ID`, `ALACRITTY_SOCKET`, `WT_SESSION`, `VTE_VERSION`, `GPG_TTY`, `SSH_TTY`, `SSH_CLIENT`, `SSH_CONNECTION`, `SSH_AUTH_SOCK`, `XDG_SESSION_ID`, `INVOCATION_ID`, `JOURNAL_STREAM`. A file that lists the environment (`{ ...process.env }` to pass it to something, the `debug` package) would otherwise miss in every new terminal, after every `cd` (`OLDPWD`) and when a window is resized. The risk is a test whose result depends on one of them *through* a listing (`Object.entries(process.env)` and then a look at `COLUMNS`): not seen. A read by name (`process.env.COLUMNS`) in a file that does not list the environment is still an input of its own (tested). In a file that lists it, it is not: `Object.keys()`, a spread and `for…in` go through the proxy's `ownKeys` and then its `getOwnPropertyDescriptor` and `get` for every name, so a read by name cannot be told from the listing, and keeping the names would bring every volatile variable back. `PWD` is left out for the same reason that no absolute path is in a key: a checkout elsewhere is the same project. `TERM`, `COLORTERM`, `HOME`, `PATH`, `USER`, `SHELL` and `TMPDIR` are not volatile and stay in the hash.
+
+- **Tests added after phase 5.** `test-cache.test.ts`: twelve natively read variables change every key and the miss names the variable; eleven kinds of change named by the miss line (a module, the test file, `package.json`, the lockfile, a preload and what it imports, a file of `cacheInputs` changed and added, `.env`, a new `.env.local`, a new `tsconfig.json`), flags / a variable set and unset / bunfig, "and N more", a snapshot file, the stale case of §5.5, the two isolation modes kept apart, the text of a parts file, `--clear-cache` removing the new files and counting only results; the block of `(cached)` lines is the same with `--isolate` and with `--parallel=2`, with hits and misses mixed and with every file cached, and is absent with `--dots`, `--only-failures` and `AGENT=1`. `test-cache-inputs.test.ts`: the `--isolate=modules` regression in four modes, a listing under `--isolate=modules`, the volatile variables, the variables of `Bun.SQL` per file. Not tested: the 50,000-path cap of the known-files table, the touch that keeps the two new kinds of file from the trim, and two runs writing the table at once.
+
+#### Proposed phase 6: the preload part of a key from what was loaded (not implemented)
+
+**What happens today (confirmed in `global_key`).** For each preload, `file_deps` computes its static import closure and `hash_deps` puts every module of it, with the configuration files above them, into the *global* key, which is the first field of every file key. A preload is typically a setup file that imports the application's bootstrap (database client, schema, configuration, logger). In a project where that closure is some hundreds of source files, a one-line change to any of them changes every key, and every test file runs. That is sound: with a shared global the preload is evaluated once for all files, and with `--isolate` it is evaluated again for each file, so each file really did run with that code loaded. It is also what the user docs say. The debug line of §5.5 now names it (`no entry: preload ./setup.ts changed: src/x.ts`).
+
+**The option.** Under `--isolate` / `--parallel` each test file has its own module registry, and the phase 5 loader hook (`test_inputs::module`) already records every module that is read from a file while the test file runs, including the ones the preload pulls in. So for those modes:
+
+1. Take the preload closures out of the global key. Keep in it only what cannot be observed at run time: the list of preload specifiers (already in the flags) and, for a preload in `node_modules`, the lockfile.
+2. Stop filtering preload modules out of a file's list (`preload_modules` in `inputs_of`): every module that was loaded for the file and is not in its own static closure becomes a `read` input with its content hash, as run-time-loaded modules already do.
+3. Lookup is unchanged: the list at the file key says which modules were loaded last time, their current hashes make the result key.
+
+A preload module that is loaded for every file is then on every list and still runs every file when it changes. What is gained is everything in the static closure that is *not* loaded when the preload runs: modules behind an `import()` that is only reached on some paths, behind `mock.module()` replacements, in branches of `require()` that were not taken, type-only imports that the scan follows and the runtime drops, and re-exports through a barrel file of which only some bindings are used (ESM still evaluates the whole barrel, so this last gain is smaller than it looks). How much that is depends on the project, and has to be measured on a real one before the work is done: record the loaded set per file (a debug counter is enough) and compare it with the static closure. If the preload imports the application eagerly, the gain is close to nothing.
+
+**Soundness argument.** A module can change the result of a test file only if it is evaluated in that file's realm, or if another module that is evaluated reads its source. The loader hook sees the first; the file hooks see the second. Under `--isolate` nothing is evaluated outside the file's window, so "loaded while the file ran" is exactly "can have affected it". A module that was *not* loaded last time but would be loaded now, because another input changed, is covered the way Go covers it: the changed input is itself on the list or in the key, the file runs, and the list is replaced.
+
+**Risks.**
+- The static closure also stands for *resolution*: a new file that shadows an import (`x.ts` next to `x/index.ts`, a new `tsconfig` path) changes what the preload loads without changing any loaded file. Today the scan resolves afresh on every run and the closure hash changes. With the loaded set this needs the configuration files of the loaded modules' directories as inputs, and still misses a shadowing file that appears. The safe variant keeps the *set of resolved paths* of the static closure in the key (a hash of the sorted paths, not of the contents) and moves only the contents to the run-time list: a new or removed module still changes every key, an edit only reaches the files that loaded it.
+- Without `--isolate` (and with `--isolate=modules`, where modules are shared) the preload is evaluated once, before or during the first file, and later files load nothing: the loaded set of a later file says nothing about the preload. Those modes must keep today's behaviour, so the key layout would differ by mode (it already includes the isolation flag).
+- The transpiler cache and the module loader must call the hook for every module, including ones served from the runtime transpiler cache and bytecode cache; phase 5 placed the hook at `transpile_source_code_of_any_provenance` and `RuntimeTranspilerStore::transpile` and tested `import()`, `require()` and `createRequire()`, not every loader (`.json`, `.toml`, text, `file`, wasm, `.node`). Each needs a test before the closure is dropped from the key, since a missing hook becomes a false hit instead of a redundant input.
+- Lists grow by the loaded part of the preload for every file (hundreds of `read` inputs per file): more to stat on a lookup (one `stat` each, hashes memoized per run) and larger list files. `MAX_INPUTS` (10,000) bounds it.
+- Workers: the coordinator filters a worker's list against `preload_modules`; that filter goes away.
+
+**Estimated work.** Two to three days: the key change behind the isolation mode (half a day), the list change and the path-set hash (half a day), a test per loader kind and for the shadowing cases (a day), measuring on a large project before and after, docs. Format bump: key `v6`.
 
 #### Measured
 
@@ -591,11 +656,25 @@ Made in phase 5 by the implementer, for the user to confirm:
 21. **Modification times are not part of an input's state** (Go's `stat` hash has them): entries stay shareable between checkouts.
 22. **Files that the scan flags (computed `import()`, `import.meta.glob`, macros) stay uncacheable** although the run-time record could now cover computed imports.
 
+Made by the owner after phase 5:
+
+23. **The write-then-read margin stays at 100 ms** (decision 15), not Go's 2 s: "edit a fixture, run" has to store on that run. The 2 s margin applies only to a file system that keeps whole seconds.
+24. **Without `--isolate`, a file that spawns a child keeps blocking the storage of the files after it** in the same process (decision 19, R14). A spawn at test time is handed on like one at import time: telling them apart is not worth a second rule, and `--isolate` / `--parallel` is the mode recommended with the cache.
+25. **Module loads are not inherited by later files without `--isolate`** (decision 19 confirmed): an edit to one test file runs that file, at the price of the `createRequire` leak of R5.
+26. **The variables that Bun reads natively are always in the key** (§4.5): Redis, S3, the proxies, the certificate paths.
+
+Made after phase 5 by the implementer, for the owner to confirm:
+
+27. **The variables of `Bun.sql` are not added to the always-tracked list**, against the letter of decision 26, because they turned out to be recorded per file already (§4.5).
+28. **Exact names for S3 (`S3_*` and `AWS_*` as Bun reads them), not the `AWS_*` prefix.**
+29. **Shell-session variables are left out of the whole-environment hash** (`VOLATILE_ENV`, §7). They stay inputs when read by name in a file that does not list the environment.
+30. **A miss on a new key is explained from two small records** (§5.5): parts per test file, one known-files table per project and mode; file names are exact only relative to the last store of *any* test file. The line starts with `no entry: `, so that it cannot be taken for a run-time input that changed.
+
 Still open:
 
 - Whether `BUN_DEBUG_TEST_CACHE` should grow into a user-facing `--cache-explain` that also lists the inputs.
-- Whether a spawn at *test* time (as opposed to import time) should stop being handed on to later files without `--isolate` (19): it is the main cost of that mode for suites where a few files spawn.
-- Whether the always-tracked variable list should grow by the ones Bun's native clients read (`DATABASE_URL`, `PG*`, `REDIS_URL`, `HTTP(S)_PROXY`, `NO_PROXY`; not `AWS_*`, whose session tokens rotate).
+- Whether `AWS_SESSION_TOKEN` / `S3_SESSION_TOKEN` should be left out of the key: a token that rotates per CI job or per hour makes every file miss, also in suites that never touch `Bun.s3`. A `cacheEnv` entry cannot remove a built-in name today (a `!NAME` form would).
+- Phase 6 (§7): whether to measure and build it.
 
 ## 9. Risks
 
@@ -607,7 +686,7 @@ Still open:
 - **R6, mutations at run time:** tests that write into the source tree (inline snapshots, generated fixtures) change their own key after the run. Do not store when `write_inline_snapshots` touched the file. Phase 5 handles the general case.
 - **R7, `--aot` / compiled runs** are excluded for now. Supporting them needs the compiled program's identity in the key.
 - **R9, `describe.shuffle` without `--seed`.** The seed drawn for it is not in the key. Solved in phase 2 without a parser flag: a file that shuffled under a drawn seed is not stored (`Summary::shuffled`).
-- **R10, what is still not an input after phase 5** (each is in the user docs): the network and what servers hold; the clock and randomness; variables read natively by `Bun.sql` / `Bun.redis` / `Bun.s3` / `fetch` proxies; files read by N-API addons and `bun:ffi`; files outside the project root; `node_modules` contents that differ from the lockfile; what `import.meta.resolve()` / `Bun.resolveSync()` find; plugins; a file's `mtime`; `JEST_WORKER_ID`-style variables, which differ per worker while the coordinator's value is the one hashed.
+- **R10, what is still not an input after phase 5** (each is in the user docs): the network and what servers hold; the clock and randomness; variables read by native code of Bun other than those of §4.5 (found by reading the clients' sources, not by an audit of every `env.get` in the runtime); files read by N-API addons and `bun:ffi`; files outside the project root; `node_modules` contents that differ from the lockfile; what `import.meta.resolve()` / `Bun.resolveSync()` find; plugins; a file's `mtime`; `JEST_WORKER_ID`-style variables, which differ per worker while the coordinator's value is the one hashed.
 - **R12, a file API without a hook is a false hit.** The hooks are per API family (decision 13). Known not to be hooked: `Bun.build` and the shell (both make the file not stored instead), `HTMLRewriter`/`Bun.serve` static routes that take a path without `Bun.file()`, `fs.watch`, `process.binding`, `Bun.openInEditor`, `Bun.Transpiler` (reads nothing), `Bun.write(dest, …)`'s destination (a write). Not audited: every `node:*` module outside `node:fs` that takes a path (`node:readline`'s history file, `node:tls` certificate options take contents, not paths; `node:worker_threads` goes through the module loader). A system-call-level audit (`strace` of a suite, compared with the lists) would be the way to check, and was not done.
 - **R13, the modified-during-the-run rule rests on clocks.** A file system whose clock is behind the system's by more than 100 ms (NFS with a skewed server) can make a file that the test wrote look older than the run, and its state when the test read it is not the state that is stored. Go's 2 s has the same hole further out.
 - **R14, handing on without `--isolate` is by process, in run order.** It is sound for reads; it is not for module loads (decision 19), nor for anything else of R5.

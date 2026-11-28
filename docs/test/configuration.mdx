@@ -335,7 +335,10 @@ rerunEach = 3
 
 #### cache
 
-<Note>Experimental. See [Caching test results](/test/runtime-behavior#caching-test-results) for what the cache tracks and what it doesn't.</Note>
+<Note>
+  Experimental. See [Caching test results](/test/runtime-behavior#caching-test-results) for what the cache tracks and
+  what it doesn't.
+</Note>
 
 Skip test files that passed before and whose inputs haven't changed:
 
@@ -348,15 +351,15 @@ The `--cache` and `--no-cache` CLI flags override this setting.
 
 #### cacheEnv
 
-With `cache`, a result is reused only while a fixed set of environment variables (`NODE_ENV`, `TZ`, `CI`, `LANG`, `LC_*`, `FORCE_COLOR`, `NO_COLOR`, `NODE_*`, `BUN_*`) has the same values. List the other variables your tests read, by name or by glob, so that a change to one runs the tests again:
+With `cache`, a result is reused only while a fixed set of environment variables has the same values: `NODE_ENV`, `TZ`, `CI`, `LANG`, `LC_*`, `FORCE_COLOR`, `NO_COLOR`, `NODE_*`, `BUN_*`, and the ones Bun's own clients read (`REDIS_URL`, `VALKEY_URL`, the `S3_*` and `AWS_*` credentials of `Bun.s3`, the proxy variables, `SSL_CERT_FILE`, `SSL_CERT_DIR`). List other variables, by name or by glob, so that a change to one runs every test again:
 
 ```toml title="bunfig.toml" icon="settings"
 [test]
 cache = true
-cacheEnv = ["DATABASE_URL", "FEATURE_*"]
+cacheEnv = ["SERVICE_REGION", "FEATURE_*"]
 ```
 
-A variable that a test, or a module it loads, reads through `process.env`, `Bun.env` or `import.meta.env` is tracked without being listed. List the ones that are read some other way: by Bun's own clients (`Bun.sql`, `Bun.redis`, `Bun.s3`, the proxy variables of `fetch`), by a child process, or by a native addon.
+A variable that a test, or a module it loads, reads through `process.env`, `Bun.env` or `import.meta.env` is tracked without being listed, for the files that read it. That includes the connection variables of `Bun.sql`. List the ones that are read some other way: by a child process or by a native addon.
 
 #### cacheInputs
 

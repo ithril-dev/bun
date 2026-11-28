@@ -408,7 +408,9 @@ A stored result is used when all of these are the same as in the run that stored
 - every `package.json`, `tsconfig.json` and `jsconfig.json` in the directories of those files and above them up to the project root, the files a tsconfig `extends`, and the file of `--tsconfig-override`. The project root is the directory of the lockfile, or the directory you run `bun test` in if there is no lockfile
 - preload scripts (`--preload`, `[test] preload`) and what they import
 - the `.env` files Bun loads (`.env`, `.env.test`, `.env.local` and the others), and the files of `--env-file`
-- the environment variables `NODE_ENV`, `TZ`, `CI`, `LANG`, `LC_*`, `FORCE_COLOR`, `NO_COLOR`, `NODE_*` and `BUN_*`, plus the ones you list in [`cacheEnv`](/test/configuration#cacheenv)
+- the environment variables `NODE_ENV`, `TZ`, `CI`, `LANG`, `LC_*`, `FORCE_COLOR`, `NO_COLOR`, `NODE_*` and `BUN_*`
+- the environment variables that Bun's own clients read: `REDIS_URL` and `VALKEY_URL` (`Bun.redis`); `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_SESSION_TOKEN`, `S3_REGION`, `S3_ENDPOINT`, `S3_BUCKET` and the same names with `AWS_` (`Bun.s3`); `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY` and their lowercase forms; `SSL_CERT_FILE` and `SSL_CERT_DIR`
+- the environment variables you list in [`cacheEnv`](/test/configuration#cacheenv)
 - the files you list in [`cacheInputs`](/test/configuration#cacheinputs)
 - what the file read while it ran (see below)
 - the file's snapshot file, `__snapshots__/<file>.snap`
@@ -420,7 +422,7 @@ A stored result is used when all of these are the same as in the run that stored
 While a test file runs, Bun records what it reads, and stores the list with the result. Before a stored result is used, everything on the list is looked at again:
 
 - **Files.** A file that the test opens or reads is on the list with a hash of its contents; one that it only asks about (`fs.existsSync`, `fs.statSync`, `fs.accessSync`) with whether it is there, what it is and its size; a directory that it lists with the names in it, so a file that is added or removed counts. A file that the test looked for and that was **not there** is on the list too: creating it runs the test again. This covers `node:fs` (sync, callback and promises, streams, `fs.glob`), `Bun.file()`, `Bun.Glob`, `Bun.mmap()`, `fetch()` of a `file:` URL, databases opened with `bun:sqlite` and `node:sqlite`, and modules loaded in ways the import graph doesn't show (`createRequire()`, a `Worker`).
-- **Environment variables.** Each variable that is looked up through `process.env`, `Bun.env` or `import.meta.env`, by the test or by a module it loads, with a hash of its value (the value itself is not written to the cache). A variable that is not set is different from an empty one. A test that lists the variables (`Object.keys(process.env)`, `{ ...process.env }`, `JSON.stringify(Bun.env)`) depends on all of them.
+- **Environment variables.** Each variable that is looked up through `process.env`, `Bun.env` or `import.meta.env`, by the test or by a module it loads, with a hash of its value (the value itself is not written to the cache). A variable that is not set is different from an empty one. The connection variables of `Bun.sql` (`DATABASE_URL`, `POSTGRES_URL`, `PGHOST`, `MYSQL_URL` and the others) are read this way too, so a change to one runs the test files that make a SQL client and no others. A test that lists the variables (`Object.keys(process.env)`, `{ ...process.env }`, `JSON.stringify(Bun.env)`) depends on all of them, except the ones a shell or terminal sets for each session, such as `PWD`, `OLDPWD`, `SHLVL`, `_`, `COLUMNS`, `LINES`, `TMUX_PANE`, `SSH_TTY` and terminal window ids: a new terminal or a `cd` doesn't run such a test again.
 
 Only files inside the project root count. Files in `node_modules` (the lockfile stands for them), in the cache directory, and anywhere outside the project are ignored, as `go test` ignores files outside the module.
 
@@ -444,14 +446,14 @@ A run that writes a snapshot (a new `toMatchSnapshot()` or `toMatchInlineSnapsho
 
 - the network: `fetch`, sockets, and what a database server, a Redis or an S3 bucket holds. A test that talks to a local `Bun.serve()` or to a database is cached like any other (`go test` does the same). If a setup step outside the tests applies migrations or seeds data, list those files in `cacheInputs`
 - the clock and randomness: `Date.now()`, `Math.random()`, `crypto.randomUUID()`
-- environment variables that Bun's own clients read without going through `process.env`: the connection variables of `Bun.sql` and `Bun.redis`, the credentials of `Bun.s3`, the proxy variables of `fetch`. List them in `cacheEnv`
+- environment variables that a child process or a native addon reads. List them in `cacheEnv`
 - files read by native code that isn't Bun's: N-API addons, `bun:ffi`
 - files outside the project root, and a `package.json` or `tsconfig.json` in a directory above it
 - the contents of `node_modules` when the lockfile hasn't changed (a package edited or patched by hand)
 - what `import.meta.resolve()` and `Bun.resolveSync()` find, `mock.module()` with a computed name, and plugins
 - the modification time of a file: a test that asserts on `mtime` sees the same contents and size
 
-To see why a file ran, set `BUN_DEBUG_TEST_CACHE=1`. Bun then prints a line per file to stderr: `cache hit`, `cache miss <file> (<why>)`, `cache skip <file> (<why it can't be cached>)`, `cache store`, or `cache nostore <file> (<why its result wasn't stored>)`. A miss names the first input that changed: `cache miss api.test.ts (fixtures/users.json changed)`, `(env API_URL changed)`, `(the environment changed)`; `(no entry)` means that the file, something it imports or a flag changed, or that it has never passed. A result that wasn't stored says why: `(it spawned a child process)`, `(out/report.json was modified while it ran, or just before)`.
+To see why a file ran, set `BUN_DEBUG_TEST_CACHE=1`. Bun then prints a line per file to stderr: `cache hit`, `cache miss <file> (<why>)`, `cache skip <file> (<why it can't be cached>)`, `cache store`, or `cache nostore <file> (<why its result wasn't stored>)`. A miss names the first thing the file read that changed: `cache miss api.test.ts (fixtures/users.json changed)`, `(env API_URL changed)`, `(the environment changed)`. When it is something known before the file runs that changed, the line starts with `no entry:` and says which part: `(no entry: imports changed: src/db.ts)`, `(no entry: package.json changed)`, `(no entry: bun.lock changed)`, `(no entry: preload ./test/setup.ts changed: src/env.ts, src/log.ts)`, `(no entry: cacheInputs drizzle/0003.sql changed)`, `(no entry: flags changed; env TZ changed)`. Up to three files are named. The comparison is with the last run in which the file passed, in this project and with the same `--isolate` setting; a file that had already changed when some other test file last passed is not named, and the line then says only `imports changed`. A plain `(no entry)` means the file has never passed there. A result that wasn't stored says why: `(it spawned a child process)`, `(out/report.json was modified while it ran, or just before)`.
 
 Without `--isolate`, test files share one global object. If one file relies on state that another leaves behind, skipping the other can change its result. `--isolate` and `--parallel` also give the cache the most to reuse, because each file then depends only on what it read itself.
 
@@ -464,7 +466,7 @@ The cache is not used, and the run behaves as if `--cache` wasn't given, with `-
 - `--changed`: git chooses the files, and the cache then skips the ones among them that have passed since they last changed.
 - `--watch`: after a change, only the files that depend on what changed run again. Bun also watches the lockfile, `bunfig.toml`, the `.env` files, the `package.json` and `tsconfig.json` files and the snapshot files that the results depend on, the files of `cacheInputs`, and the files that the tests read while they ran. A file that doesn't exist yet (a new `.env.local`, say) or a file added to a directory that a test lists is noticed on the next run, not by the watcher.
 - `--reporter=junit`: the report has the tests of a cached file as they were when the file ran, with their original durations, and the file's `<testsuite>` has `<property name="bun.cached" value="true" />`. A result stored by a run without the JUnit reporter has no line numbers, so the file runs once more the first time a report is asked for.
-- `--dots` and `--only-failures` print nothing for a cached file.
+- `--dots` and `--only-failures` print nothing for a cached file. Under an AI coding agent Bun shows failures only, so there too a cached file has no line of its own, only the `(N cached)` of the summary.
 
 #### Where results are stored
 
@@ -479,6 +481,16 @@ bun test --clear-cache
 This runs no tests. It's also always safe to delete the directory yourself.
 
 To turn the cache on for a project, set [`cache = true`](/test/configuration#cache) under `[test]` in `bunfig.toml`. `--no-cache` turns it off for one run.
+
+#### Projects with a global setup
+
+A suite that is started by a wrapper script, or that prepares a database before the tests, needs three things to get hits:
+
+- **Keep what the wrapper passes to the tests stable.** If the script that starts `bun test` sets a variable that is different on every run (a random run id, the path of a temporary file made for this run, a timestamp) and a test or a preload reads it, every file that reads it misses every time, and `BUN_DEBUG_TEST_CACHE=1` says `env <NAME> changed`. Give such a variable the same value on every run, derive the value inside the test from something stable, or keep it out of what the tests read. The same goes for a file the wrapper rewrites before each run and the tests read.
+- **Declare the state that a setup step applies outside the tests.** Migrations and seeds that a script applies to the test database before `bun test` starts are invisible: no test reads those files. List them in [`cacheInputs`](/test/configuration#cacheinputs), so that a new migration runs every test file again.
+- **Keep tests of external services out.** A test whose result depends on a service that the project doesn't control can't be cached safely. Name those files in [`cacheExclude`](/test/configuration#cacheexclude).
+
+A preload script and everything it imports is part of every result: a change to any file the preload imports, however indirectly, runs every test file again. Keep the preload's imports small if only a few tests need what it sets up.
 
 ### Memory Management
 
