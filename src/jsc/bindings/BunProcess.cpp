@@ -481,6 +481,7 @@ static std::unique_ptr<char[]> toFileURI(std::span<const char> span)
 }
 
 extern "C" size_t Bun__process_dlopen_count;
+extern "C" void Bun__TestInputs__recordAddon(const BunString* path);
 
 extern "C" DlOpenAction* CrashHandler__beginDlOpenAction(const char* path);
 extern "C" bool Bun__VM__allowAddons(void* vm);
@@ -586,6 +587,12 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(Process_functionDlopen, __attribute__((
     }
 
     RETURN_IF_EXCEPTION(scope, {});
+
+    // `bun test --cache`: the file is an input of the test file whether or not it loads.
+    if (isBunTest && !fromEmbedded) [[unlikely]] {
+        BunString addonPath = Bun::toString(filename);
+        Bun__TestInputs__recordAddon(&addonPath);
+    }
 
     // Handle known yet-to-be-working in Bun
     {

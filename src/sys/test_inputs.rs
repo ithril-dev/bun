@@ -3,7 +3,7 @@
 //! `RECORDING`.
 //!
 //! The hooks are where a JS API names a path (`NodeFS::dispatch`, `Bun.file()`, the walker of `Bun.Glob`, the
-//! module loader, `bun:sqlite`, `Bun.mmap()`), not in the system calls: what Bun reads for itself (the
+//! module loader, `process.dlopen()`, `bun:sqlite`, `Bun.mmap()`), not in the system calls: what Bun reads for itself (the
 //! resolver's directory listings, its caches) says nothing of a test.
 
 use core::sync::atomic::{AtomicBool, Ordering};

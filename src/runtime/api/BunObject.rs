@@ -1581,6 +1581,15 @@ pub(crate) mod environment_variables {
         bun_sys::test_inputs::module(path);
     }
 
+    /// `path` is what `process.dlopen()` is about to open: a native addon, also when `require()` loads it.
+    #[unsafe(no_mangle)]
+    extern "C" fn Bun__TestInputs__recordAddon(path: &bun_core::String) {
+        if !bun_sys::test_inputs::is_recording() {
+            return;
+        }
+        bun_sys::test_inputs::file(path.to_utf8().slice(), bun_sys::test_inputs::Kind::Read);
+    }
+
     /// `name` is what `bun:sqlite` was asked to open.
     ///
     /// # Safety

@@ -447,7 +447,7 @@ A run that writes a snapshot (a new `toMatchSnapshot()` or `toMatchInlineSnapsho
 - the network: `fetch`, sockets, and what a database server, a Redis or an S3 bucket holds. A test that talks to a local `Bun.serve()` or to a database is cached like any other (`go test` does the same). If a setup step outside the tests applies migrations or seeds data, list those files in `cacheInputs`
 - the clock and randomness: `Date.now()`, `Math.random()`, `crypto.randomUUID()`
 - environment variables that a child process or a native addon reads. List them in `cacheEnv`
-- files read by native code that isn't Bun's: N-API addons, `bun:ffi`
+- files read by native code that isn't Bun's: N-API addons, `bun:ffi`. The `.node` file of an addon is itself tracked: a test file that loads one from the project with `require()` or `process.dlopen()` runs again after the addon is rebuilt. An addon in `node_modules` is covered by the lockfile, like the rest of its package. A library opened with `bun:ffi` is not tracked
 - files outside the project root, and a `package.json` or `tsconfig.json` in a directory above it
 - the contents of `node_modules` when the lockfile hasn't changed (a package edited or patched by hand)
 - what `import.meta.resolve()` and `Bun.resolveSync()` find, `mock.module()` with a computed name, and plugins

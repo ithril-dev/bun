@@ -1,7 +1,7 @@
 // What a test file reads while it runs is an input of its cached result (`bun test --cache`).
 // Apart from test-cache.test.ts, which is about what is known before a file runs and is 2,500 lines long.
 import { Database } from "bun:sqlite";
-import { describe, expect, test } from "bun:test";
+import { beforeAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isWindows, tempDir } from "harness";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -975,6 +975,100 @@ describe.concurrent("bun test --cache and a module that an earlier test file of 
       expect(outcome(await run(cwd, args))).toEqual(allMiss("src/seed.ts changed"));
     },
   );
+});
+
+// `require()` of a `.node` file goes to `process.dlopen()` without asking the module loader.
+describe.concurrent("bun test --cache and a native addon", () => {
+  const createRequire = `import { createRequire } from "node:module";`;
+  // The scan follows neither: the specifier is computed.
+  const loads: [name: string, body: string][] = [
+    ["process.dlopen()", `process.dlopen({ exports: {} }, join(dir, "native", "addon.node"))`],
+    ["require()", `createRequire(import.meta.url)(["./native/", "addon.node"].join(""))`],
+  ];
+  const modes = [["--isolate"], ["--parallel=2"], ["--isolate=modules"], [] as string[]];
+  const cases = loads.flatMap(([name, body]) => modes.map(args => [name, args, body] as const));
+
+  test.each(cases)("a file that %s cannot load is an input of the test file %j", async (_, args, body) => {
+    using dir = tempDir("test-cache-inputs-addon-not-loaded", {
+      ...project,
+      "a.test.ts": testFile("a", `expect(() => ${body}).toThrow();`, createRequire),
+      "b.test.ts": testFile("b", `expect(() => ${body}).toThrow();`, createRequire),
+      "native/addon.node": "no shared object",
+    });
+    const cwd = String(dir);
+    expect(outcome(await run(cwd, args))).toEqual(stored(["a", "b"]));
+    expect(outcome(await run(cwd, args))).toEqual(hit("a.test.ts", "b.test.ts"));
+    writeFileSync(join(cwd, "native/addon.node"), "still no shared object");
+    const why = "native/addon.node changed";
+    expect(outcome(await run(cwd, args))).toEqual({
+      ...stored(["a", "b"]),
+      misses: { "a.test.ts": why, "b.test.ts": why },
+    });
+  });
+
+  // An addon that needs no header: Bun calls napi_register_module_v1() and takes what it returns as the exports.
+  const compiler = isWindows ? null : Bun.which("cc");
+  const built: Buffer[] = [];
+  beforeAll(async () => {
+    if (!compiler) return;
+    using dir = tempDir("test-cache-inputs-addon-build", {
+      "addon.c": `
+        const char *version(void) { return VERSION; }
+        void *napi_register_module_v1(void *env, void *exports) { return exports; }
+      `,
+    });
+    for (const version of ["one", "two"]) {
+      await using proc = Bun.spawn({
+        cmd: [compiler, "-shared", "-fPIC", `-DVERSION="${version}"`, "-o", `${version}.node`, "addon.c"],
+        cwd: String(dir),
+        env: bunEnv,
+        stderr: "pipe",
+      });
+      const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+      expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+      built.push(readFileSync(join(String(dir), `${version}.node`)));
+    }
+  });
+
+  // Only the first test file of a process that shares a global has `process.dlopen()` called for it by `require()`.
+  test.skipIf(!compiler).each(cases)(
+    "an addon that %s loads is an input of every test file that loads it %j",
+    async (_, args, body) => {
+      using dir = tempDir("test-cache-inputs-addon-loaded", {
+        ...project,
+        "a.test.ts": testFile("a", `expect(${body}).toBeObject();`, createRequire),
+        "b.test.ts": testFile("b", `expect(${body}).toBeObject();`, createRequire),
+        "native/addon.node": built[0],
+      });
+      const cwd = String(dir);
+      expect(outcome(await run(cwd, args))).toEqual(stored(["a", "b"]));
+      expect(outcome(await run(cwd, args))).toEqual(hit("a.test.ts", "b.test.ts"));
+      writeFileSync(join(cwd, "native/addon.node"), built[1]);
+      const why = "native/addon.node changed";
+      expect(outcome(await run(cwd, args))).toEqual({
+        ...stored(["a", "b"]),
+        misses: { "a.test.ts": why, "b.test.ts": why },
+      });
+    },
+  );
+
+  // The scan follows this one: the addon is in the key of the file, as a module that it imports is.
+  test.skipIf(!compiler).each(modes)("an addon that require() loads from a constant path %j", async (...args) => {
+    using dir = tempDir("test-cache-inputs-addon-constant", {
+      ...project,
+      "a.test.ts": testFile("a", `expect(require("./native/addon.node")).toBeObject();`),
+      "plain.test.ts": testFile("plain", "expect(1).toBe(1);"),
+      "native/addon.node": built[0],
+    });
+    const cwd = String(dir);
+    expect(outcome(await run(cwd, args))).toEqual(stored(["a", "plain"]));
+    expect(outcome(await run(cwd, args))).toEqual(hit("a.test.ts", "plain.test.ts"));
+    writeFileSync(join(cwd, "native/addon.node"), built[1]);
+    const changed = await run(cwd, args);
+    expect(changed.ran).toContain("a");
+    expect(changed.misses["a.test.ts"]).toContain("native/addon.node");
+    expect(changed.exitCode).toBe(0);
+  });
 });
 
 describe.concurrent("bun test --cache and [test] cacheInputs, cacheExclude", () => {
