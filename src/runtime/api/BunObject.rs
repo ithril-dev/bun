@@ -1550,12 +1550,6 @@ pub(crate) mod environment_variables {
         bun_core::handle_oom(env_map.put(slot.key, &stored.bytes));
     }
 
-    /// `bun test --cache`: whether `process.env` is to be the proxy that says which variables are read.
-    #[unsafe(no_mangle)]
-    extern "C" fn Bun__TestInputs__wrapsEnv() -> bool {
-        bun_sys::test_inputs::wraps_env()
-    }
-
     /// `name` is the variable that was read, or `None` when the variables were listed.
     #[unsafe(no_mangle)]
     extern "C" fn Bun__TestInputs__recordEnv(name: Option<&EncodedSlice<'_>>) {

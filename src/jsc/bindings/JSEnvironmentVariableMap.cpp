@@ -43,7 +43,6 @@ extern "C" bool Bun__getEnvValue(JSGlobalObject* globalObject, const EncodedSlic
 extern "C" void Bun__setEnvValue(JSGlobalObject* globalObject, const BunString* name, const BunString* value);
 extern "C" bool Bun__Node__ProcessPendingDeprecation;
 extern "C" bool isBunTest;
-extern "C" bool Bun__TestInputs__wrapsEnv();
 extern "C" void Bun__TestInputs__recordEnv(const EncodedSlice* name);
 
 namespace Bun {
@@ -1058,8 +1057,6 @@ JSC_DEFINE_HOST_FUNCTION(jsRecordEnvRead, (JSGlobalObject * globalObject, JSC::C
 
 JSObject* recordReadsOfEnvironmentVariables(Zig::GlobalObject* globalObject, JSObject* env)
 {
-    if (!Bun__TestInputs__wrapsEnv()) [[likely]]
-        return env;
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSC::JSFunction* wrap = JSC::JSFunction::create(vm, globalObject, processObjectInternalsRecordingEnvCodeGenerator(vm), globalObject);

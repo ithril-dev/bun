@@ -38,6 +38,7 @@
 #include "wtf/SIMDUTF.h"
 #include <JavaScriptCore/ObjectPrototype.h>
 #include "BunBuiltinNames.h"
+#include "TestInputs.h"
 #include "sqlite3_error_codes.h"
 #include "wtf/FastBitVector.h"
 #include "wtf/Vector.h"
@@ -1628,7 +1629,8 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementOpenStatementFunction, (JSC::JSGlobalObje
         openFlags = JSC::toInt32(flags.asNumber());
     }
 
-    Bun__TestInputs__recordDatabase(path.legacyCStringPointer());
+    if (Bun::TestInputs::isRecording()) [[unlikely]]
+        Bun__TestInputs__recordDatabase(path.legacyCStringPointer());
     SqlitePtr<sqlite3> db;
     int statusCode = sqlite3_open_v2(path.legacyCStringPointer(), outPtr(db), openFlags, nullptr);
 

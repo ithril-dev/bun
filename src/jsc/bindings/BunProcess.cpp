@@ -4,6 +4,7 @@
 #include "BunProcess.h"
 #include "BunCompiledModules.h"
 #include "BunSignalActions.h"
+#include "TestInputs.h"
 #include "ObjectBindings.h"
 #include "OutPtr.h"
 #include "OwnedFd.h"
@@ -589,7 +590,7 @@ JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(Process_functionDlopen, __attribute__((
     RETURN_IF_EXCEPTION(scope, {});
 
     // `bun test --cache`: the file is an input of the test file whether or not it loads.
-    if (isBunTest && !fromEmbedded) [[unlikely]] {
+    if (Bun::TestInputs::isRecording() && !fromEmbedded) [[unlikely]] {
         BunString addonPath = Bun::toString(filename);
         Bun__TestInputs__recordAddon(&addonPath);
     }

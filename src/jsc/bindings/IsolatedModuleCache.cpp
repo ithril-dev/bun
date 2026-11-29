@@ -1,6 +1,7 @@
 #include "IsolatedModuleCache.h"
 #include "BunClientData.h"
 #include "ModuleLoader.h"
+#include "TestInputs.h"
 #include "ZigGlobalObject.h"
 #include "ZigSourceProvider.h"
 #include "JavaScriptCore/JSCInlines.h"
@@ -52,7 +53,7 @@ Zig::SourceProvider* IsolatedModuleCache::lookup(JSC::VM& vm, const WTF::String&
         return nullptr;
     // `bun test --cache` records a module where it is transpiled, which a hit here skips: the file that
     // gets this provider depends on the module as much as the file that it was transpiled for.
-    if (!pluginContents) {
+    if (!pluginContents && TestInputs::isRecording()) [[unlikely]] {
         BunString borrowedKey = Bun::toString(key);
         Bun__TestInputs__recordModule(&borrowedKey);
     }

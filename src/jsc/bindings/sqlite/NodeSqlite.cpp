@@ -47,6 +47,7 @@ static constexpr bool lazy_sqlite3_has_session = true;
 #include "ZigGlobalObject.h"
 #include "ErrorCode.h"
 #include "BunString.h"
+#include "TestInputs.h"
 #include "JSDOMBinding.h"
 #include "JSDOMGlobalObjectInlines.h"
 #include "DOMIsoSubspaces.h"
@@ -814,7 +815,8 @@ bool JSDatabaseSync::open(JSGlobalObject* globalObject, ThrowScope& scope)
     auto utf8 = tryUTF8(globalObject, scope, m_location);
     RETURN_IF_EXCEPTION(scope, false);
     SqlitePtr<sqlite3> db;
-    Bun__TestInputs__recordDatabase(utf8.legacyCStringPointer());
+    if (Bun::TestInputs::isRecording()) [[unlikely]]
+        Bun__TestInputs__recordDatabase(utf8.legacyCStringPointer());
     int r = sqlite3_open_v2(utf8.legacyCStringPointer(), outPtr(db), flags, nullptr);
     if (r != SQLITE_OK) {
         if (db) {

@@ -1,6 +1,6 @@
 //! What a test file reads while it runs, for `bun test --cache`: the files that it opens, stats or lists, and the
 //! environment variables that it looks up. A run without the cache records nothing: every hook is one load of
-//! `RECORDING`.
+//! `RECORDING`, in C++ as well (`TestInputs.h`).
 //!
 //! The hooks are where a JS API names a path (`NodeFS::dispatch`, `Bun.file()`, the walker of `Bun.Glob`, the
 //! module loader, `process.dlopen()`, `dlopen()` of `bun:ffi`, `bun:sqlite`, `Bun.mmap()`), not in the system calls: what Bun reads for itself (the
@@ -12,7 +12,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use bun_core::{Fd, Mutex, strings};
 use bun_paths::Path;
 
+// C++ loads these two in place (`TestInputs.h`): a call into Rust to find that nothing is recorded costs more.
+#[unsafe(export_name = "Bun__TestInputs__isRecording")]
 static RECORDING: AtomicBool = AtomicBool::new(false);
+#[unsafe(export_name = "Bun__TestInputs__wrapsEnv")]
 static WRAPS_ENV: AtomicBool = AtomicBool::new(false);
 static ENV_IS_BUNS: AtomicBool = AtomicBool::new(false);
 
@@ -101,10 +104,6 @@ pub fn wrap_env() {
     WRAPS_ENV.store(true, Ordering::Relaxed);
 }
 
-pub fn wraps_env() -> bool {
-    WRAPS_ENV.load(Ordering::Relaxed)
-}
-
 /// From here on, what is read below `root` and not below one of `excluded` is recorded.
 pub fn start(root: &[u8], excluded: Vec<Box<[u8]>>) {
     let mut state = STATE.lock();
@@ -151,8 +150,11 @@ pub fn file_at(dir: Fd, path: &[u8], kind: Kind) {
 
 /// While `is_buns`, what is read of `process.env` is read by Bun itself and is not recorded: between two test
 /// files that share a global, the runner lists the variables to put back the ones that a file changed.
+#[inline]
 pub fn env_is_read_by_bun(is_buns: bool) {
-    ENV_IS_BUNS.store(is_buns, Ordering::Relaxed);
+    if is_recording() {
+        ENV_IS_BUNS.store(is_buns, Ordering::Relaxed);
+    }
 }
 
 /// `None`: the variables were listed.

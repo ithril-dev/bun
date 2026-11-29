@@ -120,6 +120,7 @@
 #include "JSDOMOperation.h"
 #include "JSDOMURL.h"
 #include "JSEnvironmentVariableMap.h"
+#include "TestInputs.h"
 #include "JSErrorEvent.h"
 #include "JSEvent.h"
 #include "JSEventEmitter.h"
@@ -3546,8 +3547,10 @@ JSC::JSObject* GlobalObject::processEnvObject()
     auto scope = DECLARE_THROW_SCOPE(vm);
     JSObject* env = Bun::createEnvironmentVariablesMap(this);
     RETURN_IF_EXCEPTION(scope, nullptr);
-    env = Bun::recordReadsOfEnvironmentVariables(this, env);
-    RETURN_IF_EXCEPTION(scope, nullptr);
+    if (Bun::TestInputs::wrapsEnv()) [[unlikely]] {
+        env = Bun::recordReadsOfEnvironmentVariables(this, env);
+        RETURN_IF_EXCEPTION(scope, nullptr);
+    }
     // The Windows builtin can run user code that reads process.env and builds it first.
     if (JSObject* existing = m_processEnvObject.get())
         return existing;
