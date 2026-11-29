@@ -639,56 +639,57 @@ describe.concurrent("bun test --cache and the environment that a test reads", ()
 });
 
 describe.concurrent("bun test --cache and what it cannot follow", () => {
-  test.each([
-    ["Bun.spawnSync", `Bun.spawnSync({ cmd: [process.execPath, "--version"] });`, "it spawned a child process"],
-    [
-      "Bun.spawn",
-      `await Bun.spawn({ cmd: [process.execPath, "--version"], stdout: "ignore" }).exited;`,
-      "it spawned a child process",
-    ],
-    [
-      "node:child_process",
-      `execFileSync(process.execPath, ["--version"]);`,
-      "it spawned a child process",
-      `import { execFileSync } from "node:child_process";`,
-    ],
-    ["the shell", "await Bun.$`echo shell`.quiet();", "it ran a shell command"],
-    ["Bun.build", `await Bun.build({ entrypoints: [join(dir, "entry.ts")] });`, "it called Bun.build()"],
-    // TinyCC's setjmp/longjmp error handling conflicts with ASan.
-    ...(isWindows || isASAN
-      ? []
-      : [
-          [
-            "cc() of bun:ffi",
-            `const { symbols } = cc({ source: join(dir, "add.c"), symbols: { add: { args: ["int", "int"], returns: "int" } } });
+  test.each(
+    (
+      [
+        ["Bun.spawnSync", `Bun.spawnSync({ cmd: [process.execPath, "--version"] });`, "it spawned a child process"],
+        [
+          "Bun.spawn",
+          `await Bun.spawn({ cmd: [process.execPath, "--version"], stdout: "ignore" }).exited;`,
+          "it spawned a child process",
+        ],
+        [
+          "node:child_process",
+          `execFileSync(process.execPath, ["--version"]);`,
+          "it spawned a child process",
+          `import { execFileSync } from "node:child_process";`,
+        ],
+        ["the shell", "await Bun.$`echo shell`.quiet();", "it ran a shell command"],
+        ["Bun.build", `await Bun.build({ entrypoints: [join(dir, "entry.ts")] });`, "it called Bun.build()"],
+        // TinyCC's setjmp/longjmp error handling conflicts with ASan.
+        ...(isWindows || isASAN
+          ? []
+          : [
+              [
+                "cc() of bun:ffi",
+                `const { symbols } = cc({ source: join(dir, "add.c"), symbols: { add: { args: ["int", "int"], returns: "int" } } });
              expect(symbols.add(1, 2)).toBe(3);`,
-            "it compiled C with cc() of bun:ffi",
-            `import { cc } from "bun:ffi";`,
-          ],
-        ]),
-  ] as [name: string, body: string, why: string, imports?: string][])(
-    "a test that uses %s is not stored",
-    async (_, body, why, imports = "") => {
-      using dir = tempDir("test-cache-inputs-untracked", {
-        ...project,
-        "entry.ts": "export default 1;",
-        "add.c": "int add(int a, int b) { return a + b; }",
-        "t.test.ts": testFile("t", body, imports),
-        "plain.test.ts": testFile("plain", "expect(1).toBe(1);"),
-      });
-      const cwd = String(dir);
-      const expected = { ...stored(["plain", "t"]), unstored: { "t.test.ts": why } };
-      expect(outcome(await run(cwd, ["--isolate"]))).toEqual(expected);
-      expect(outcome(await run(cwd, ["--isolate"]))).toEqual({
-        ...expected,
-        ran: ["t"],
-        cached: ["plain.test.ts"],
-      });
-      // A worker says the same to its coordinator.
-      rmSync(join(cwd, ".test-cache"), { recursive: true });
-      expect(outcome(await run(cwd, ["--parallel=2"]))).toEqual(expected);
-    },
-  );
+                "it compiled C with cc() of bun:ffi",
+                `import { cc } from "bun:ffi";`,
+              ],
+            ]),
+      ] as [name: string, body: string, why: string, imports?: string][]
+    ).map(([name, body, why, imports = ""]): [string, string, string, string] => [name, body, why, imports]),
+  )("a test that uses %s is not stored", async (_, body, why, imports) => {
+    using dir = tempDir("test-cache-inputs-untracked", {
+      ...project,
+      "entry.ts": "export default 1;",
+      "add.c": "int add(int a, int b) { return a + b; }",
+      "t.test.ts": testFile("t", body, imports),
+      "plain.test.ts": testFile("plain", "expect(1).toBe(1);"),
+    });
+    const cwd = String(dir);
+    const expected = { ...stored(["plain", "t"]), unstored: { "t.test.ts": why } };
+    expect(outcome(await run(cwd, ["--isolate"]))).toEqual(expected);
+    expect(outcome(await run(cwd, ["--isolate"]))).toEqual({
+      ...expected,
+      ran: ["t"],
+      cached: ["plain.test.ts"],
+    });
+    // A worker says the same to its coordinator.
+    rmSync(join(cwd, ".test-cache"), { recursive: true });
+    expect(outcome(await run(cwd, ["--parallel=2"]))).toEqual(expected);
+  });
 
   test("a test that talks to a local server is stored: the network is not followed", async () => {
     using dir = tempDir("test-cache-inputs-network", {
