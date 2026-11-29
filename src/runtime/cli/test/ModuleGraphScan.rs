@@ -13,6 +13,7 @@ use bun_bundler::mal_prelude::*;
 use bun_alloc::Arena;
 use bun_bundler::{BundleV2, Transpiler};
 use bun_collections::StringHashMap;
+use bun_js_parser::ChaiImports;
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_sha_hmac::SHA256;
 use bun_sys as sys;
@@ -190,8 +191,9 @@ impl ModuleGraphScan {
             }
         }
 
+        let named_imports = bundle.graph.ast.items_named_imports();
         for (idx, records) in import_records.iter().enumerate() {
-            for record in records.as_slice() {
+            for (record_index, record) in records.as_slice().iter().enumerate() {
                 if let Some(notes) = scan.notes.get_mut(idx) {
                     use bun_ast::ImportRecordFlags;
                     let specifier: &[u8] = record.path.text;
@@ -201,7 +203,22 @@ impl ModuleGraphScan {
                     } else if record.flags.contains(ImportRecordFlags::IS_EXTERNAL)
                         && notes.package.is_none()
                     {
-                        notes.package = Some(specifier.into());
+                        // "vitest" and "@jest/globals" are built-in modules to the run, whatever `node_modules`
+                        // has, but the parser of the run takes `assert` and `should` of "vitest" from "chai".
+                        let is_builtin =
+                            bun_jsc::module_loader::bun_aliases_get(specifier).is_some();
+                        let imports_chai = specifier == b"vitest"
+                            && named_imports[idx].values().iter().any(|import| {
+                                import.import_record_index as usize == record_index
+                                    && (import.alias).is_some_and(|alias| {
+                                        ChaiImports::name(alias.slice()).is_some()
+                                    })
+                            });
+                        notes.package = match (is_builtin, imports_chai) {
+                            (false, _) => Some(specifier.into()),
+                            (true, true) => Some(Box::from(&b"chai"[..])),
+                            (true, false) => None,
+                        };
                     }
                 }
                 let dep = record.source_index;

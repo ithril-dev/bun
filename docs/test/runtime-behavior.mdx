@@ -433,7 +433,7 @@ Without `--isolate`, test files share one global object and one module registry:
 **Never cached.** Bun runs these files every time, because it can't tell what they load:
 
 - a file that has, anywhere in what it imports, an `import()`, `require()` or `require.resolve()` of a computed path, an `import.meta.glob()`, a macro, or an import that can't be resolved
-- a file that imports a package from `node_modules` in a project with no lockfile
+- a file that imports a package from `node_modules` in a project with no lockfile. `"vitest"` and `"@jest/globals"` are not packages here: `bun test` provides them itself, whatever is installed. `assert` and `should` imported from `"vitest"` do come from the `chai` package, so a file that imports one of them needs the lockfile
 - a file that calls `toMatchFileSnapshot()`, and a file that uses `describe.shuffle` unless you pass `--seed`
 - every file, if a preload script is one of the above
 - a file that starts a child process (`Bun.spawn`, `node:child_process`), runs a shell command (`` Bun.$`...` ``) or calls `Bun.build()`, or compiles C with `cc()` of `bun:ffi`: what those read (for `cc()`, the headers that the source includes and the libraries it links) can't be recorded. The same goes, on macOS, for `fs.cp()` of a directory when it is cloned in one step. Without `--isolate`, the files that run after such a file in the same process aren't stored either

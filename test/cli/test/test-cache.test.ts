@@ -1205,6 +1205,42 @@ describe.concurrent("bun test --cache and packages", () => {
     expect(cached.exitCode).toBe(0);
   });
 
+  test("without a lockfile, a file that imports what the test runner itself stands in for is cached", async () => {
+    const body = (name: string) => `test("${name}", () => {
+      require("node:fs").appendFileSync(import.meta.dir + "/ran.log", "${name}\\n");
+      expect(1).toBe(1);
+    });`;
+    using dir = tempDir("test-cache-no-lockfile-runner", {
+      "package.json": JSON.stringify({ name: "project" }),
+      "vitest.test.ts": `import { test, expect } from "vitest";\n${body("vitest")}`,
+      "jest.test.ts": `import { test, expect } from "@jest/globals";\n${body("jest")}`,
+      "required.test.ts": `const { test, expect } = require("vitest");\n${body("required")}`,
+      // `assert` and `should` of "vitest" are imported from the package "chai".
+      "chai.test.ts": `import { test, expect, assert } from "vitest";\nassert.ok(true);\n${body("chai")}`,
+      // Not what the runner stands in for: a path in the package.
+      "config.test.ts": `import { test, expect } from "bun:test";\nimport "vitest/config";\n${body("config")}`,
+      "node_modules/chai/package.json": JSON.stringify({ name: "chai", version: "1.0.0", main: "index.js" }),
+      "node_modules/chai/index.js": `exports.assert = { ok() {} };`,
+      "node_modules/vitest/package.json": JSON.stringify({ name: "vitest", version: "1.0.0", main: "index.js" }),
+      "node_modules/vitest/index.js": `throw new Error("the package was loaded");`,
+      "node_modules/vitest/config.js": ``,
+    });
+    const cwd = String(dir);
+    const skips = {
+      "chai.test.ts": 'chai.test.ts imports "chai" and there is no lockfile',
+      "config.test.ts": 'config.test.ts imports "vitest/config" and there is no lockfile',
+    };
+    const first = await run(cwd);
+    expect({ skips: first.skips, unstored: first.unstored }).toEqual({ skips, unstored: {} });
+    expect(takeRan(cwd).sort()).toEqual(["chai", "config", "jest", "required", "vitest"]);
+    expect(first.exitCode).toBe(0);
+
+    const second = await run(cwd);
+    expect(second.skips).toEqual(skips);
+    expect(takeRan(cwd).sort()).toEqual(["chai", "config"]);
+    expect(second.exitCode).toBe(0);
+  });
+
   /** `packages/app` depends on the workspace package `shared`, which node_modules links to. */
   function workspace(cwd: string) {
     symlinkSync(join(cwd, "packages", "shared"), join(cwd, "node_modules", "shared"), "junction");

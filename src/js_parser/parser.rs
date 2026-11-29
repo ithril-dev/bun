@@ -619,10 +619,11 @@ impl JSXImportSymbols {
 }
 
 #[derive(Default)]
-pub(crate) struct ChaiImports(pub(crate) Vec<(&'static [u8], Ref)>);
+pub struct ChaiImports(pub(crate) Vec<(&'static [u8], Ref)>);
 
 impl ChaiImports {
-    pub(crate) fn name(alias: &[u8]) -> Option<&'static [u8]> {
+    /// The export of "chai" that `import { <alias> } from "vitest"` imports under `bun test`.
+    pub fn name(alias: &[u8]) -> Option<&'static [u8]> {
         [b"assert".as_slice(), b"should"]
             .into_iter()
             .find(|&name| name == alias)
