@@ -409,7 +409,7 @@ A stored result is used when all of these are the same as in the run that stored
 - preload scripts (`--preload`, `[test] preload`) and what they import
 - the `.env` files Bun loads (`.env`, `.env.test`, `.env.local` and the others), and the files of `--env-file`
 - the environment variables `NODE_ENV`, `TZ`, `CI`, `LANG`, `LC_*`, `FORCE_COLOR`, `NO_COLOR`, `NODE_*` and `BUN_*`
-- the environment variables that Bun's own clients read: `REDIS_URL` and `VALKEY_URL` (`Bun.redis`); `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_SESSION_TOKEN`, `S3_REGION`, `S3_ENDPOINT`, `S3_BUCKET` and the same names with `AWS_` (`Bun.s3`); `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY` and their lowercase forms; `SSL_CERT_FILE` and `SSL_CERT_DIR`
+- the environment variables that Bun's own clients read: `REDIS_URL` and `VALKEY_URL` (`Bun.redis`); `S3_ACCESS_KEY_ID`, `S3_SECRET_ACCESS_KEY`, `S3_REGION`, `S3_ENDPOINT`, `S3_BUCKET` and the same names with `AWS_` (`Bun.s3`); `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY` and their lowercase forms; `SSL_CERT_FILE` and `SSL_CERT_DIR`
 - the environment variables you list in [`cacheEnv`](/test/configuration#cacheenv)
 - the files you list in [`cacheInputs`](/test/configuration#cacheinputs)
 - what the file read while it ran (see below)
@@ -446,7 +446,7 @@ A run that writes a snapshot (a new `toMatchSnapshot()` or `toMatchInlineSnapsho
 
 - the network: `fetch`, sockets, and what a database server, a Redis or an S3 bucket holds. A test that talks to a local `Bun.serve()` or to a database is cached like any other (`go test` does the same). If a setup step outside the tests applies migrations or seeds data, list those files in `cacheInputs`
 - the clock and randomness: `Date.now()`, `Math.random()`, `crypto.randomUUID()`
-- environment variables that a child process or a native addon reads. List them in `cacheEnv`
+- environment variables that a child process or a native addon reads, and the session tokens of `Bun.s3` (`S3_SESSION_TOKEN`, `AWS_SESSION_TOKEN`): a token that is renewed every hour would run every test again. List them in `cacheEnv` if a change has to count
 - files read by native code that isn't Bun's: N-API addons, `bun:ffi`. The `.node` file of an addon is itself tracked: a test file that loads one from the project with `require()` or `process.dlopen()` runs again after the addon is rebuilt. An addon in `node_modules` is covered by the lockfile, like the rest of its package. A library opened with `bun:ffi` is not tracked
 - files outside the project root, and a `package.json` or `tsconfig.json` in a directory above it
 - the contents of `node_modules` when the lockfile hasn't changed (a package edited or patched by hand)

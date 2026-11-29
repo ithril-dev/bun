@@ -117,18 +117,18 @@ const TRACKED_ENV_PREFIXES: [&[u8]; 3] = [b"LC_", b"BUN_", b"NODE_"];
 /// the proxies of `fetch` (`Loader::scheme_proxy`, `all_proxy`, `no_proxy_list`) and the certificates of TLS
 /// (`env_var::SSL_CERT_FILE`, `SSL_CERT_DIR`). A name that one of those starts to read belongs here.
 /// `Bun.sql` is not here: it reads `Bun.env`, which is recorded for the file that reads it.
-const TRACKED_NATIVE_ENV: [&[u8]; 24] = [
+/// Nor are `S3_SESSION_TOKEN` and `AWS_SESSION_TOKEN`, which `Bun.s3` reads too: a token that rotates would cost
+/// every hit, and it does not say which bucket or account a test talks to.
+const TRACKED_NATIVE_ENV: [&[u8]; 22] = [
     b"REDIS_URL",
     b"VALKEY_URL",
     b"S3_ACCESS_KEY_ID",
     b"S3_SECRET_ACCESS_KEY",
-    b"S3_SESSION_TOKEN",
     b"S3_REGION",
     b"S3_ENDPOINT",
     b"S3_BUCKET",
     b"AWS_ACCESS_KEY_ID",
     b"AWS_SECRET_ACCESS_KEY",
-    b"AWS_SESSION_TOKEN",
     b"AWS_REGION",
     b"AWS_ENDPOINT",
     b"AWS_BUCKET",

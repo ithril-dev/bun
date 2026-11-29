@@ -1508,7 +1508,6 @@ describe.concurrent("bun test --cache and the environment", () => {
     ["S3_BUCKET", "one", "two"],
     ["S3_ENDPOINT", "http://localhost:9000", "http://localhost:9001"],
     ["AWS_REGION", "us-east-1", "eu-west-1"],
-    ["AWS_SESSION_TOKEN", "one", "two"],
     ["HTTP_PROXY", "http://localhost:3128", "http://localhost:3129"],
     ["https_proxy", "http://localhost:3128", "http://localhost:3129"],
     ["ALL_PROXY", "http://localhost:3128", "http://localhost:3129"],
@@ -1530,6 +1529,16 @@ describe.concurrent("bun test --cache and the environment", () => {
     const unset = await runAfter(cwd, () => {}, ["--cache"], { TZ: "" }, { TZ: undefined });
     expect(unset.ran).toEqual(["a", "b", "c"]);
     expect(unset.exitCode).toBe(0);
+  });
+
+  // `Bun.s3` reads them, but a token that rotates says nothing of what a test talks to.
+  test.each(["AWS_SESSION_TOKEN", "S3_SESSION_TOKEN"])("%s is not tracked: a new token does not miss", async name => {
+    using dir = tempDir("test-cache-env-session-token", loggedFixture);
+    const cwd = String(dir);
+    const rotated = await runAfter(cwd, () => {}, ["--cache"], { [name]: "one" }, { [name]: "two" });
+    expect(rotated.ran).toEqual([]);
+    expect(rotated.keys).toEqual(rotated.before.keys);
+    expect(rotated.exitCode).toBe(0);
   });
 
   test("a variable that is not tracked does not miss, and neither do the cache's own", async () => {

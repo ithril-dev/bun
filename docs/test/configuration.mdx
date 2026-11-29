@@ -351,7 +351,7 @@ The `--cache` and `--no-cache` CLI flags override this setting.
 
 #### cacheEnv
 
-With `cache`, a result is reused only while a fixed set of environment variables has the same values: `NODE_ENV`, `TZ`, `CI`, `LANG`, `LC_*`, `FORCE_COLOR`, `NO_COLOR`, `NODE_*`, `BUN_*`, and the ones Bun's own clients read (`REDIS_URL`, `VALKEY_URL`, the `S3_*` and `AWS_*` credentials of `Bun.s3`, the proxy variables, `SSL_CERT_FILE`, `SSL_CERT_DIR`). List other variables, by name or by glob, so that a change to one runs every test again:
+With `cache`, a result is reused only while a fixed set of environment variables has the same values: `NODE_ENV`, `TZ`, `CI`, `LANG`, `LC_*`, `FORCE_COLOR`, `NO_COLOR`, `NODE_*`, `BUN_*`, and the ones Bun's own clients read (`REDIS_URL`, `VALKEY_URL`, the `S3_*` and `AWS_*` access key, secret, region, endpoint and bucket of `Bun.s3`, the proxy variables, `SSL_CERT_FILE`, `SSL_CERT_DIR`). The session tokens `S3_SESSION_TOKEN` and `AWS_SESSION_TOKEN` are not in the set, because they are renewed often; list them here if you want a new token to run the tests again. List other variables, by name or by glob, so that a change to one runs every test again:
 
 ```toml title="bunfig.toml" icon="settings"
 [test]
