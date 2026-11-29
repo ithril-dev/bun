@@ -18,12 +18,12 @@ pub(crate) enum Kind {
     /// u64 elapsed_ns, u32 line, str name, u32 n × {str scope_name,
     /// u32 scope_line}, u32 has_failure [, str name, str message, str body, u32 uncaught]
     TestDone,
-    /// 11 × u32: file_idx, pass, fail, skip, todo, expectations, skipped_label,
-    /// files, shuffled, retried, unhandled; u64 elapsed_ns; 3 × u32, 0 where nobody measures: the megabytes by which the worker grew at most, those of its largest child,
+    /// 10 × u32: file_idx, pass, fail, skip, todo, expectations, skipped_label,
+    /// files, shuffled, unhandled; u64 elapsed_ns; 3 × u32, 0 where nobody measures: the megabytes by which the worker grew at most, those of its largest child,
     /// and the worker's peak RSS so far
     /// then str: `runner::first_loads`
-    /// then u32: `TestCache::SnapshotUse::unstorable_since`
-    /// then str: `TestCache::RuntimeInputs::encode`, empty unless the worker runs with `--test-worker-inputs`
+    /// then, only when the worker runs with `--test-worker-inputs` (the coordinator has `--cache`): u32 retried,
+    /// u32 `TestCache::SnapshotUse::unstorable_since`, str `TestCache::RuntimeInputs::encode`
     FileDone,
     /// 3 × str: failures, skips, todos (verbatim repeat-buffer bytes)
     RepeatBufs,
@@ -48,7 +48,7 @@ impl TryFrom<u8> for Kind {
 }
 
 /// In the order in which `FileDone` has them.
-pub(crate) fn counters(summary: &mut Summary) -> [&mut u32; 9] {
+pub(crate) fn counters(summary: &mut Summary) -> [&mut u32; 8] {
     let Summary {
         pass,
         fail,
@@ -58,7 +58,8 @@ pub(crate) fn counters(summary: &mut Summary) -> [&mut u32; 9] {
         skipped_because_label: skipped,
         files,
         shuffled,
-        retried,
+        // After the rest of `FileDone`, for `--cache` alone.
+        retried: _,
     } = summary;
     [
         pass,
@@ -69,7 +70,6 @@ pub(crate) fn counters(summary: &mut Summary) -> [&mut u32; 9] {
         skipped,
         files,
         shuffled,
-        retried,
     ]
 }
 

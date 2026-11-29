@@ -534,9 +534,11 @@ impl<'a> Coordinator<'a> {
         let (growth_of_worker, largest_child) = (rd.u32(), rd.u32());
         self.max_worker_peak_rss_mb = self.max_worker_peak_rss_mb.max(rd.u32());
         rd.str().clone_into(&mut self.workers[slot].first_loads);
-        let snapshot_use = rd.u32();
-        let inputs = rd.str();
+        // The worker sends the rest when it runs with `--test-worker-inputs`, which it does when there is a cache.
         if let Some(cache) = self.reporter.cache.get() {
+            counted.retried = rd.u32();
+            let snapshot_use = rd.u32();
+            let inputs = rd.str();
             let tests = self
                 .test_records
                 .get(idx)

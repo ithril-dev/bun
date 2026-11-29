@@ -2508,6 +2508,7 @@ impl Cache {
         {
             *now -= *before;
         }
+        counted.retried -= earlier.retried;
         self.store(
             test_file,
             Outcome {

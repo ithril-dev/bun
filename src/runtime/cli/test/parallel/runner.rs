@@ -521,7 +521,8 @@ fn tick_until(vm: &VirtualMachine, mut is_over: impl FnMut() -> bool) {
 struct RunningFile {
     before: crate::test_runner::jest::Summary,
     before_unhandled: u32,
-    before_snapshots: SnapshotUse,
+    /// `None` unless the coordinator stores results (`--test-worker-inputs`).
+    before_snapshots: Option<SnapshotUse>,
     started_ns: u64,
     resident_at_start: Option<ResidentAtStart>,
 }
@@ -549,7 +550,15 @@ impl RunningFile {
             link.emit(frame::Kind::RefusedChange, |wf| wf.str(&refusal));
         }
         let first_loads = first_loads(vm);
-        let inputs = inputs.map_or(Vec::new(), |inputs| inputs.end_file().encode());
+        // Both or neither: the coordinator reads them when it has a cache, which is when it passes
+        // `--test-worker-inputs`.
+        let for_cache = (inputs.zip(self.before_snapshots)).map(|(inputs, before_snapshots)| {
+            (
+                after.retried - self.before.retried,
+                SnapshotUse::of(reporter).unstorable_since(before_snapshots),
+                inputs.end_file().encode(),
+            )
+        });
         link.emit(frame::Kind::FileDone, |wf| {
             wf.u32(link.file_idx.get());
             let before = frame::counters(&mut self.before);
@@ -562,8 +571,11 @@ impl RunningFile {
             wf.u32(growth.largest_child);
             wf.u32(growth.peak);
             wf.str(&first_loads);
-            wf.u32(SnapshotUse::of(reporter).unstorable_since(self.before_snapshots));
-            wf.str(&inputs);
+            if let Some((retried, snapshot_use, inputs)) = &for_cache {
+                wf.u32(*retried);
+                wf.u32(*snapshot_use);
+                wf.str(inputs);
+            }
         });
     }
 }
@@ -616,7 +628,7 @@ fn run_files(
         let running = RunningFile {
             before: reporter.summary(),
             before_unhandled: reporter.jest.unhandled_errors_between_tests.get(),
-            before_snapshots: SnapshotUse::of(reporter),
+            before_snapshots: inputs.is_some().then(|| SnapshotUse::of(reporter)),
             started_ns: bun_core::Timespec::now(bun_core::TimespecMockMode::ForceRealTime).ns(),
             resident_at_start: start_measuring_growth(vm, is_growth_written),
         };
