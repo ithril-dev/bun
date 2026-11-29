@@ -2109,6 +2109,7 @@ impl Cache {
             (untracked::SHELL, "ran a shell command"),
             (untracked::BUILD, "called Bun.build()"),
             (untracked::COPY, "copied a directory with fs.cp()"),
+            (untracked::CC, "compiled C with cc() of bun:ffi"),
             (untracked::TOO_MANY, "read too many files or variables"),
         ];
         if let Some((_, what)) =

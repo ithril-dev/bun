@@ -3,7 +3,7 @@
 //! `RECORDING`.
 //!
 //! The hooks are where a JS API names a path (`NodeFS::dispatch`, `Bun.file()`, the walker of `Bun.Glob`, the
-//! module loader, `process.dlopen()`, `bun:sqlite`, `Bun.mmap()`), not in the system calls: what Bun reads for itself (the
+//! module loader, `process.dlopen()`, `dlopen()` of `bun:ffi`, `bun:sqlite`, `Bun.mmap()`), not in the system calls: what Bun reads for itself (the
 //! resolver's directory listings, its caches) says nothing of a test.
 
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -32,6 +32,8 @@ pub mod untracked {
     pub const BUILD: u32 = 1 << 2;
     /// `fs.cp()` of a directory.
     pub const COPY: u32 = 1 << 4;
+    /// `cc()` of `bun:ffi`.
+    pub const CC: u32 = 1 << 5;
     /// More paths or names than `MAX_INPUTS`, or more bytes than `MAX_BYTES`.
     pub const TOO_MANY: u32 = 1 << 3;
 }

@@ -1011,6 +1011,8 @@ impl FFI {
         if !object.is_object() {
             return Err(global_this.throw_invalid_arguments(format_args!("Expected object")));
         }
+        // `bun test --cache`: TinyCC reads the sources, and the headers and libraries that it finds for them.
+        bun_sys::test_inputs::did(bun_sys::test_inputs::untracked::CC);
 
         // Step 1. compile the user's code
 
@@ -1540,13 +1542,22 @@ impl FFI {
         let dylib: bun_sys::DynLib = 'brk: {
             // SAFETY: none to give. Whoever calls `dlopen` of `bun:ffi` answers for the library.
             let open = |path: &[u8]| unsafe { bun_sys::DynLib::open(path) };
+            // `bun test --cache`: a path is an input of the test file whether or not it opens. A bare name is
+            // the system loader's to find, and what it finds is not recorded.
+            if bun_sys::test_inputs::is_recording()
+                && name.iter().any(|&unit| bun_paths::is_sep(unit))
+            {
+                bun_sys::test_inputs::file(name, bun_sys::test_inputs::Kind::Read);
+            }
             // First try using the name directly
             match open(name) {
                 Ok(d) => break 'brk d,
                 Err(_) => {
                     // if that fails, try resolving the filepath relative to the current working directory
                     let cwd = Fs::FileSystem::get().top_level_dir();
-                    match open(&bun_resolver::resolve_keeping_sep(&[cwd, name])) {
+                    let in_cwd = bun_resolver::resolve_keeping_sep(&[cwd, name]);
+                    bun_sys::test_inputs::file(&in_cwd, bun_sys::test_inputs::Kind::Read);
+                    match open(&in_cwd) {
                         Ok(d) => break 'brk d,
                         Err(_) => {
                             // Then, if that fails, report an error with the library name and system error

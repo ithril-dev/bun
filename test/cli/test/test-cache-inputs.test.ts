@@ -1,8 +1,9 @@
 // What a test file reads while it runs is an input of its cached result (`bun test --cache`).
 // Apart from test-cache.test.ts, which is about what is known before a file runs and is 2,500 lines long.
+import { suffix } from "bun:ffi";
 import { Database } from "bun:sqlite";
 import { beforeAll, describe, expect, test } from "bun:test";
-import { bunEnv, bunExe, isWindows, tempDir } from "harness";
+import { bunEnv, bunExe, isASAN, isLinux, isWindows, tempDir } from "harness";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -205,7 +206,8 @@ describe.concurrent("bun test --cache and a file that a test reads", () => {
       "bun:sqlite",
       `new Database(join(dir, "data/input.sqlite"), { readonly: true }).query("select 1").get();`,
       "edit",
-      `import { Database } from "bun:sqlite";`,
+      `import { suffix } from "bun:ffi";
+import { Database } from "bun:sqlite";`,
     ],
     [
       "node:sqlite",
@@ -652,12 +654,25 @@ describe.concurrent("bun test --cache and what it cannot follow", () => {
     ],
     ["the shell", "await Bun.$`echo shell`.quiet();", "it ran a shell command"],
     ["Bun.build", `await Bun.build({ entrypoints: [join(dir, "entry.ts")] });`, "it called Bun.build()"],
+    // TinyCC's setjmp/longjmp error handling conflicts with ASan.
+    ...(isWindows || isASAN
+      ? []
+      : [
+          [
+            "cc() of bun:ffi",
+            `const { symbols } = cc({ source: join(dir, "add.c"), symbols: { add: { args: ["int", "int"], returns: "int" } } });
+             expect(symbols.add(1, 2)).toBe(3);`,
+            "it compiled C with cc() of bun:ffi",
+            `import { cc } from "bun:ffi";`,
+          ],
+        ]),
   ] as [name: string, body: string, why: string, imports?: string][])(
     "a test that uses %s is not stored",
     async (_, body, why, imports = "") => {
       using dir = tempDir("test-cache-inputs-untracked", {
         ...project,
         "entry.ts": "export default 1;",
+        "add.c": "int add(int a, int b) { return a + b; }",
         "t.test.ts": testFile("t", body, imports),
         "plain.test.ts": testFile("plain", "expect(1).toBe(1);"),
       });
@@ -1068,6 +1083,114 @@ describe.concurrent("bun test --cache and a native addon", () => {
     expect(changed.ran).toContain("a");
     expect(changed.misses["a.test.ts"]).toContain("native/addon.node");
     expect(changed.exitCode).toBe(0);
+  });
+});
+
+// `dlopen()` of `bun:ffi` asks neither the module loader nor `process.dlopen()`.
+describe.concurrent("bun test --cache and a library that bun:ffi opens", () => {
+  const library = `native/lib.${suffix}`;
+  const imports = `import { dlopen } from "bun:ffi";`;
+  const symbols = `{ version: { args: [], returns: "int" } }`;
+  const opens = (path: string) => `
+    const lib = dlopen(${path}, ${symbols});
+    expect(lib.symbols.version()).toBeNumber();
+    lib.close();
+  `;
+  const why = `${library} changed`;
+
+  test("a file that dlopen() cannot open is an input of the test file", async () => {
+    const body = `expect(() => dlopen(join(dir, ${JSON.stringify(library)}), ${symbols})).toThrow();`;
+    using dir = tempDir("test-cache-inputs-ffi-not-opened", {
+      ...project,
+      "a.test.ts": testFile("a", body, imports),
+      "plain.test.ts": testFile("plain", "expect(1).toBe(1);"),
+      [library]: "no shared object",
+    });
+    const cwd = String(dir);
+    expect(outcome(await run(cwd, ["--isolate"]))).toEqual(stored(["a", "plain"]));
+    expect(outcome(await run(cwd, ["--isolate"]))).toEqual(hit("a.test.ts", "plain.test.ts"));
+    writeFileSync(join(cwd, library), "still no shared object");
+    expect(outcome(await run(cwd, ["--isolate"]))).toEqual({
+      ...stored(["a"]),
+      cached: ["plain.test.ts"],
+      misses: { "a.test.ts": why },
+    });
+  });
+
+  const compiler = isWindows ? null : Bun.which("cc");
+  const built: Buffer[] = [];
+  beforeAll(async () => {
+    if (!compiler) return;
+    using dir = tempDir("test-cache-inputs-ffi-build", { "lib.c": "int version(void) { return VERSION; }" });
+    for (const version of ["1", "2"]) {
+      await using proc = Bun.spawn({
+        cmd: [compiler, "-shared", "-fPIC", `-DVERSION=${version}`, "-o", `${version}.lib`, "lib.c"],
+        cwd: String(dir),
+        env: bunEnv,
+        stderr: "pipe",
+      });
+      const [stderr, exitCode] = await Promise.all([proc.stderr.text(), proc.exited]);
+      expect({ stderr, exitCode }).toEqual({ stderr: "", exitCode: 0 });
+      built.push(readFileSync(join(String(dir), `${version}.lib`)));
+    }
+  });
+
+  test.skipIf(!compiler).each([["--isolate"], ["--parallel=2"], ["--isolate=modules"], [] as string[]])(
+    "a library that dlopen() opens is an input of every test file that opens it %j",
+    async (...args) => {
+      const body = opens(`join(dir, ${JSON.stringify(library)})`);
+      using dir = tempDir("test-cache-inputs-ffi-opened", {
+        ...project,
+        "a.test.ts": testFile("a", body, imports),
+        "b.test.ts": testFile("b", body, imports),
+        [library]: built[0],
+      });
+      const cwd = String(dir);
+      expect(outcome(await run(cwd, args))).toEqual(stored(["a", "b"]));
+      expect(outcome(await run(cwd, args))).toEqual(hit("a.test.ts", "b.test.ts"));
+      writeFileSync(join(cwd, library), built[1]);
+      expect(outcome(await run(cwd, args))).toEqual({
+        ...stored(["a", "b"]),
+        misses: { "a.test.ts": why, "b.test.ts": why },
+      });
+    },
+  );
+
+  // A name without a directory is the system loader's to find first; Bun then looks in the directory it runs in.
+  test.skipIf(!compiler).each([
+    ["a path relative to the working directory", `./${library}`, library],
+    ["a bare name that only the working directory has", `lib-of-the-fixture.${suffix}`, `lib-of-the-fixture.${suffix}`],
+  ])("a library opened by %s is an input", async (_, name, file) => {
+    using dir = tempDir("test-cache-inputs-ffi-relative", {
+      ...project,
+      "a.test.ts": testFile("a", opens(JSON.stringify(name)), imports),
+      [file]: built[0],
+    });
+    const cwd = String(dir);
+    expect(outcome(await run(cwd, ["--isolate"]))).toEqual(stored(["a"]));
+    expect(outcome(await run(cwd, ["--isolate"]))).toEqual(hit("a.test.ts"));
+    writeFileSync(join(cwd, file), built[1]);
+    expect(outcome(await run(cwd, ["--isolate"]))).toEqual({
+      ...stored(["a"]),
+      misses: { "a.test.ts": `${file} changed` },
+    });
+  });
+
+  test.skipIf(!isLinux)("a library that the system loader finds by its name is not an input", async () => {
+    using dir = tempDir("test-cache-inputs-ffi-system", {
+      ...project,
+      "a.test.ts": testFile(
+        "a",
+        `const lib = dlopen("libc.so.6", { getpid: { args: [], returns: "int" } });
+         expect(lib.symbols.getpid()).toBe(process.pid);`,
+        imports,
+      ),
+    });
+    const cwd = String(dir);
+    expect(outcome(await run(cwd, ["--isolate"]))).toEqual(stored(["a"]));
+    // A file of that name in the project is not what was opened.
+    writeFileSync(join(cwd, "libc.so.6"), "no shared object");
+    expect(outcome(await run(cwd, ["--isolate"]))).toEqual(hit("a.test.ts"));
   });
 });
 
