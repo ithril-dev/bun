@@ -532,9 +532,10 @@ describe.concurrent("bun test --cache and the environment that a test reads", ()
     expect(outcome(await run(cwd, [], env))).toEqual(stored(["t"]));
     expect(outcome(await run(cwd, [], env))).toEqual(hit("t.test.ts"));
     const changed = await run(cwd, [], { ANY_VARIABLE: "2" });
-    expect(outcome(changed)).toEqual({ ...stored(["t"]), misses: { "t.test.ts": "the environment changed" } });
-    const added = await run(cwd, [], { ...env, ANOTHER: "" });
-    expect(outcome(added)).toEqual({ ...stored(["t"]), misses: { "t.test.ts": "the environment changed" } });
+    expect(outcome(changed)).toEqual({ ...stored(["t"]), misses: { "t.test.ts": "env ANY_VARIABLE changed" } });
+    // Against what the last pass found, which is what the list holds.
+    const added = await run(cwd, [], { ANY_VARIABLE: "2", ANOTHER: "" });
+    expect(outcome(added)).toEqual({ ...stored(["t"]), misses: { "t.test.ts": "env ANOTHER added" } });
     // Where the cache is says nothing of a test.
     const moved = await run(cwd, [], { ...env, BUN_DEBUG_TEST_CACHE: "true" });
     expect(outcome(moved)).toEqual(hit("t.test.ts"));
@@ -547,10 +548,16 @@ describe.concurrent("bun test --cache and the environment that a test reads", ()
       "reads.test.ts": testFile("reads", `expect(process.env.COLUMNS).not.toBe("never");`),
     });
     const cwd = String(dir);
-    const env = { OLDPWD: "/one", SHLVL: "1", COLUMNS: "80", LINES: "24", _: "/usr/bin/one", TMUX_PANE: "%1" };
+    const env = {
+      ...{ OLDPWD: "/one", SHLVL: "1", COLUMNS: "80", LINES: "24", _: "/usr/bin/one", TMUX_PANE: "%1" },
+      ...{ KITTY_PUBLIC_KEY: "1", ATUIN_SESSION: "1", I3SOCK: "/run/one", SYSTEMD_EXEC_PID: "1", CLAUDE_PID: "1" },
+    };
     const args = ["--isolate"];
     expect(outcome(await run(cwd, args, env))).toEqual(stored(["lists", "reads"]));
-    const elsewhere = { OLDPWD: "/two", SHLVL: "2", COLUMNS: "80", LINES: "50", _: "/usr/bin/two", TMUX_PANE: "%2" };
+    const elsewhere = {
+      ...{ OLDPWD: "/two", SHLVL: "2", COLUMNS: "80", LINES: "50", _: "/usr/bin/two", TMUX_PANE: "%2" },
+      ...{ KITTY_PUBLIC_KEY: "2", ATUIN_SESSION: "2", SYSTEMD_EXEC_PID: "2", CLAUDE_CODE_SESSION_ID: "2" },
+    };
     expect(outcome(await run(cwd, args, elsewhere))).toEqual(hit("lists.test.ts", "reads.test.ts"));
     // Read by its name, in a file that does not list them, such a variable is an input like any other.
     expect(outcome(await run(cwd, args, { ...env, COLUMNS: "120" }))).toEqual({
@@ -561,7 +568,43 @@ describe.concurrent("bun test --cache and the environment that a test reads", ()
     expect(outcome(await run(cwd, args, { ...env, SOMETHING_ELSE: "1" }))).toEqual({
       ...stored(["lists"]),
       cached: ["reads.test.ts"],
-      misses: { "lists.test.ts": "the environment changed" },
+      misses: { "lists.test.ts": "env SOMETHING_ELSE added" },
+    });
+  });
+
+  test("a miss names the variables that a test file which lists them found changed, added and removed", async () => {
+    using dir = tempDir("test-cache-inputs-env-named", {
+      ...project,
+      "t.test.ts": testFile("t", `expect(Object.keys(process.env).length).toBeGreaterThan(0);`),
+    });
+    const cwd = String(dir);
+    const env = { A_CHANGED: "hunter2-secret", B_REMOVED: "1", D_MORE: "1", E_MORE: "1", SHLVL: "1" };
+    expect(outcome(await run(cwd, [], env))).toEqual(stored(["t"]));
+    const [list] = Object.values(records(cwd));
+    // A name and the first bytes of the hash of the value, and not for what a shell sets for each session.
+    expect(list).toMatch(/^var [0-9a-f]{16} A_CHANGED$/m);
+    expect(list).toMatch(/^var [0-9a-f]{16} PATH$/m);
+    expect(list).not.toMatch(/^var \S+ (SHLVL|BUN_DEBUG_TEST_CACHE|BUN_TEST_CACHE_DIR)$/m);
+    expect(list).not.toContain("hunter2");
+
+    const one = await run(cwd, [], { ...env, B_REMOVED: undefined });
+    expect(outcome(one)).toEqual({ ...stored(["t"]), misses: { "t.test.ts": "env B_REMOVED removed" } });
+    const elsewhere = { A_CHANGED: "2", C_ADDED: "1", D_MORE: "2", E_MORE: "2", SHLVL: "2" };
+    expect(outcome(await run(cwd, [], elsewhere))).toEqual({
+      ...stored(["t"]),
+      misses: { "t.test.ts": "env A_CHANGED changed, env C_ADDED added, env D_MORE changed and 1 more" },
+    });
+    // The result of each environment is still there.
+    expect(outcome(await run(cwd, [], elsewhere))).toEqual(hit("t.test.ts"));
+
+    // A list that an earlier build wrote has no names: the result is found as before, and a miss has no name.
+    for (const [name, text] of Object.entries(records(cwd))) {
+      writeFileSync(join(cwd, ".test-cache", name), text.replace(/^var .*\n/gm, ""));
+    }
+    expect(outcome(await run(cwd, [], elsewhere))).toEqual(hit("t.test.ts"));
+    expect(outcome(await run(cwd, [], { ...elsewhere, C_ADDED: "2" }))).toEqual({
+      ...stored(["t"]),
+      misses: { "t.test.ts": "the environment changed" },
     });
   });
 
@@ -785,7 +828,7 @@ describe.concurrent("bun test --cache and files that share what they read", () =
     expect(outcome(await run(cwd, args, { UNRELATED: "2" }))).toEqual({
       ...stored(["b"]),
       cached: ["a.test.ts"],
-      misses: { "b.test.ts": "the environment changed" },
+      misses: { "b.test.ts": "env UNRELATED changed" },
     });
   });
 

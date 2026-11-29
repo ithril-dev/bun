@@ -146,7 +146,7 @@ const TRACKED_NATIVE_ENV: [&[u8]; 22] = [
 /// What a shell or a terminal sets anew for each session, window or command: not part of what a test file that
 /// lists the environment depends on. Listing reads every variable by its name too, so in such a file a read of
 /// one of these by name cannot be told from the listing; in a file that does not list, it is an input.
-const VOLATILE_ENV: [&[u8]; 30] = [
+const VOLATILE_ENV: [&[u8]; 44] = [
     b"_",
     b"PWD",
     b"OLDPWD",
@@ -177,6 +177,20 @@ const VOLATILE_ENV: [&[u8]; 30] = [
     b"XDG_SESSION_ID",
     b"INVOCATION_ID",
     b"JOURNAL_STREAM",
+    b"SYSTEMD_EXEC_PID",
+    b"MANAGERPID",
+    b"KITTY_PUBLIC_KEY",
+    b"DESKTOP_STARTUP_ID",
+    b"I3SOCK",
+    b"GNOME_KEYRING_CONTROL",
+    b"GPG_AGENT_INFO",
+    b"ATUIN_SESSION",
+    b"ATUIN_HISTORY_ID",
+    b"CLAUDE_CODE_SESSION_ID",
+    b"CLAUDE_CODE_BRIDGE_SESSION_ID",
+    b"CLAUDE_CODE_MESSAGING_SOCKET",
+    b"CLAUDE_CODE_MESSAGING_TOKEN",
+    b"CLAUDE_PID",
 ];
 /// Where the cache is and whether it explains itself say nothing of a result.
 const UNTRACKED_ENV: [&[u8]; 2] = [b"BUN_TEST_CACHE_DIR", b"BUN_DEBUG_TEST_CACHE"];
@@ -1096,8 +1110,42 @@ fn changed_parts<'a>(
     (!changed.is_empty()).then(|| changed.join("; "))
 }
 
-/// What a test file read when it last passed, as stored under its key: `input <kind> <state> <name>` lines.
-fn encode_record(key: &Key, test_file: &[u8], inputs: &[Input]) -> Vec<u8> {
+/// Of each variable that `Cache::all_env_state` hashes: the first bytes of the hash of its value.
+type EnvDigests = BTreeMap<Box<[u8]>, Box<[u8]>>;
+const ENV_DIGEST_BYTES: usize = 8;
+
+/// How `now` differs from `before`, for `BUN_DEBUG_TEST_CACHE`. `None`: it does not, as far as they say.
+fn env_difference(before: &EnvDigests, now: &EnvDigests) -> Option<String> {
+    let removed = (before.keys()).filter(|name| !now.contains_key(*name));
+    let differing = (now.iter()).filter_map(|(name, digest)| match before.get(name) {
+        Some(known) if known == digest => None,
+        Some(_) => Some((name, "changed")),
+        None => Some((name, "added")),
+    });
+    let mut differing: Vec<_> = differing
+        .chain(removed.map(|name| (name, "removed")))
+        .collect();
+    differing.sort_unstable();
+    let mut names = String::new();
+    for (index, (name, how)) in differing.iter().take(MAX_NAMED).enumerate() {
+        names.push_str(if index == 0 { "" } else { ", " });
+        let mut word = Vec::new();
+        write_word(&mut word, name);
+        let _ =
+            core::fmt::Write::write_fmt(&mut names, format_args!("env {} {how}", BStr::new(&word)));
+    }
+    match differing.len().saturating_sub(MAX_NAMED) {
+        0 => {}
+        more => {
+            let _ = core::fmt::Write::write_fmt(&mut names, format_args!(" and {more} more"));
+        }
+    }
+    (!names.is_empty()).then_some(names)
+}
+
+/// What a test file read when it last passed, as stored under its key: `input <kind> <state> <name>` lines, and
+/// for a file that listed the environment a `var <digest> <name>` line for each variable.
+fn encode_record(key: &Key, test_file: &[u8], inputs: &[Input], env: &EnvDigests) -> Vec<u8> {
     let mut out = Vec::new();
     let _ = writeln!(out, "{}", BStr::new(RECORD_FORMAT));
     let _ = writeln!(out, "key {}", bun_core::fmt::hex_lower(key));
@@ -1112,12 +1160,17 @@ fn encode_record(key: &Key, test_file: &[u8], inputs: &[Input]) -> Vec<u8> {
         write_word(&mut out, &input.name);
         out.push(b'\n');
     }
+    for (name, digest) in env {
+        let _ = write!(out, "var {} ", BStr::new(digest));
+        write_word(&mut out, name);
+        out.push(b'\n');
+    }
     let _ = writeln!(out, "{}", BStr::new(ENTRY_END));
     out
 }
 
 /// `None`: not the list of this format for `key`.
-fn decode_record(bytes: &[u8], key: &Key) -> Option<Vec<Input>> {
+fn decode_record(bytes: &[u8], key: &Key) -> Option<(Vec<Input>, EnvDigests)> {
     let body = bytes.strip_suffix(b"\n")?;
     let mut lines = strings::split(body, b"\n");
     if lines.next()? != RECORD_FORMAT {
@@ -1125,6 +1178,7 @@ fn decode_record(bytes: &[u8], key: &Key) -> Option<Vec<Input>> {
     }
     let hex = format!("{}", bun_core::fmt::hex_lower(key));
     let mut inputs = Vec::new();
+    let mut env = EnvDigests::new();
     let (mut has_key, mut ended) = (false, false);
     for line in lines {
         if ended {
@@ -1157,10 +1211,20 @@ fn decode_record(bytes: &[u8], key: &Key) -> Option<Vec<Input>> {
                     state: state.into(),
                 });
             }
+            // Only ever read to print a line: one that is not as it should be is left out.
+            b"var" => {
+                let parsed = strings::split_once_char(value, b' ')
+                    .and_then(|(digest, name)| Some((read_word(name)?, digest)));
+                if let Some((name, digest)) = parsed
+                    && env.len() < test_inputs::MAX_INPUTS
+                {
+                    env.insert(name, digest.into());
+                }
+            }
             _ => {}
         }
     }
-    (has_key && ended).then_some(inputs)
+    (has_key && ended).then_some((inputs, env))
 }
 
 /// What a test file read while it ran, as the process that ran it knows it.
@@ -2075,6 +2139,21 @@ impl Cache {
         hex_state("set:", &hasher.finish())
     }
 
+    fn env_digests(&self) -> EnvDigests {
+        let digest = |value: &[u8]| {
+            format!(
+                "{}",
+                bun_core::fmt::hex_lower(&hash_value(value)[..ENV_DIGEST_BYTES])
+            )
+        };
+        (self.env.iter())
+            .filter(|(name, _)| {
+                !UNTRACKED_ENV.contains(&&***name) && !VOLATILE_ENV.contains(&&***name)
+            })
+            .map(|(name, value)| (name.clone(), digest(value).into_bytes().into()))
+            .collect()
+    }
+
     fn absolute(&self, relative: &[u8]) -> Path {
         Path::resolve(&[
             FileSystem::get().top_level_dir(),
@@ -2207,14 +2286,20 @@ impl Cache {
                     None => no_entry(),
                 }
             })?;
-        let mut inputs = decode_record(&bytes, key)
+        let (mut inputs, env) = decode_record(&bytes, key)
             .ok_or_else(|| Some(String::from("the list of what it read is not valid")))?;
         // What the list says is what was found when it was written: what is found now names the result.
         let mut changed = None;
         for input in &mut inputs {
             let now = (self.current_state(input)).unwrap_or_else(|| Box::from(&b"unreadable"[..]));
             if now != input.state {
-                changed = changed.or_else(|| Some(input.shown()));
+                changed = changed.or_else(|| {
+                    // A list that a build before the names wrote has none.
+                    let named = (input.kind == InputKind::AllEnv && !env.is_empty())
+                        .then(|| env_difference(&env, &self.env_digests()))
+                        .flatten();
+                    Some(named.unwrap_or_else(|| format!("{} changed", input.shown())))
+                });
                 input.state = now;
             }
         }
@@ -2222,7 +2307,7 @@ impl Cache {
         let (_, path) = self.entry_path(&result);
         let bytes = bun_sys::File::read_from(bun_sys::Fd::cwd(), path.as_bytes()).map_err(
             |_| match changed {
-                Some(input) => Some(format!("{input} changed")),
+                Some(changed) => Some(changed),
                 None => no_entry(),
             },
         )?;
@@ -2549,8 +2634,13 @@ impl Cache {
         };
         // The result first: a list without it is a miss, a result without its list is never found.
         let result = result_key(key, &inputs);
-        let written = (self.write(&result, &entry.encode(&result, &relative)))
-            .and_then(|()| self.write(key, &encode_record(key, &relative, &inputs)));
+        let written = (self.write(&result, &entry.encode(&result, &relative))).and_then(|()| {
+            let env = match inputs.iter().any(|input| input.kind == InputKind::AllEnv) {
+                true => self.env_digests(),
+                false => EnvDigests::new(),
+            };
+            self.write(key, &encode_record(key, &relative, &inputs, &env))
+        });
         match written {
             Ok(()) => {
                 if let Some(own) = self.file_parts.get(test_file) {
