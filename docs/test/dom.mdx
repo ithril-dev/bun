@@ -59,7 +59,14 @@ By default, test files share one global object and one module registry. Files wi
 
 With [`--isolate` or `--parallel`](/test/parallel), every file gets its own window and its own copy of every module. Use them when files in different environments import the same DOM library, because a shared module stays bound to the first window it saw.
 
-The DOM package itself is the exception: each process loads it once, outside the files' globals, so its code stays compiled from file to file. As in Vitest's `vmThreads` and `vmForks` pools, the plain arrays, promises and functions that jsdom's own code creates belong to another realm:
+happy-dom is loaded into each file's global object, as in Vitest's default pool. Its classes extend that global's `Error` and `Object`, so what the window creates is an instance of them:
+
+```ts
+new DOMException("aborted", "AbortError") instanceof Error; // true
+document.createElement("div") instanceof Object; // true
+```
+
+jsdom is the exception: each process loads it once, outside the files' globals, so its code stays compiled from file to file. As in Vitest's `vmThreads` and `vmForks` pools, the plain arrays, promises and functions that jsdom's own code creates belong to another realm:
 
 ```ts
 event.composedPath() instanceof Array; // false with --isolate
@@ -68,7 +75,7 @@ expect(element.getAttributeNames()).toStrictEqual(["class"]); // passes
 element instanceof HTMLElement; // true
 ```
 
-With [`--isolate=modules`](/test/parallel#--isolate) there is one global object, the package is loaded into it, and these are ordinary arrays.
+With [`--isolate=modules`](/test/parallel#--isolate) there is one global object, jsdom is loaded into it, and these are ordinary arrays.
 
 `require("jsdom")` in a test file loads a second copy of the package. The window's own `JSDOM` object is `globalThis.jsdom`.
 

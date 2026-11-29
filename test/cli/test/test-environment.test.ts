@@ -241,7 +241,7 @@ describe.concurrent("test environment", () => {
       "jsdom.test.js jsdom#1",
       "node.test.js node",
     ];
-    // With --isolate a process numbers its windows across files, and --parallel decides which process runs which file.
+    // With --isolate a process numbers the windows of jsdom across files, and --parallel decides which process runs which file.
     const withoutNumbers = (lines: string[]) => lines.map(line => line.replace(/#\d+$/, ""));
 
     test.each([
@@ -942,10 +942,11 @@ describe.concurrent("test environment", () => {
       "afterAll happy-dom#1",
       "abort happy-dom#1",
       "close happy-dom#1",
-      "2.test.js happy-dom#2 http://localhost:3000",
-      "afterAll happy-dom#2",
-      "abort happy-dom#2",
-      "close happy-dom#2",
+      // happy-dom is loaded into each file's global, so every file has the package's first window.
+      "2.test.js happy-dom#1 http://localhost:3000",
+      "afterAll happy-dom#1",
+      "abort happy-dom#1",
+      "close happy-dom#1",
       "3.test.js jsdom#1 http://localhost:3000",
       "afterAll jsdom#1",
       "close jsdom#1",
@@ -956,7 +957,74 @@ describe.concurrent("test environment", () => {
     expect(exitCode).toBe(0);
   });
 
-  test("--isolate: the package is evaluated once, outside the files' globals", async () => {
+  test("--isolate: happy-dom is evaluated for each file, in the file's global", async () => {
+    const file = `
+      import { expect, test } from "bun:test";
+      test("environment", () => {
+        expect(globalThis.leftByAnotherFile).toBeUndefined();
+        globalThis.leftByAnotherFile = true;
+        console.log(environment, packageSees());
+      });`;
+    using dir = tempDir("test-environment", {
+      ...fakePackages,
+      "node_modules/happy-dom/index.js": `
+        console.log("evaluated");
+        ${fakePackages["node_modules/happy-dom/index.js"]}
+        const { Window } = exports;
+        const ErrorOfPackage = Error;
+        exports.Window = class extends Window {
+          packageSees = () => [typeof leftByAnotherFile, ErrorOfPackage === globalThis.Error, typeof document].join();
+        };`,
+      "bunfig.toml": `[test]\nenvironment = "happy-dom"\n`,
+      "1.test.js": file,
+      "2.test.js": file,
+    });
+    const { stdout, stderr, exitCode } = await bunTest(String(dir), "--isolate");
+    expect(stdout.filter(line => !/^(?:open|abort|close) /.test(line))).toEqual([
+      "evaluated",
+      "happy-dom#1 boolean,true,object",
+      "evaluated",
+      "happy-dom#1 boolean,true,object",
+    ]);
+    expect(summary(stderr)).toEqual(["2 pass", "0 fail"]);
+    expect(exitCode).toBe(0);
+  });
+
+  // React's scheduler reads "window" from a timer, and happy-dom's abort() takes a few turns of the event loop.
+  test.each(["--isolate", "--isolate=modules"])(
+    "%s: a timer the file left still has the window while happy-dom closes",
+    async flag => {
+      using dir = tempDir("test-environment", {
+        ...fakePackages,
+        "node_modules/happy-dom/index.js": `${fakePackages["node_modules/happy-dom/index.js"]}
+          const { setTimeout } = globalThis;
+          const { Window } = exports;
+          exports.Window = class extends Window {
+            constructor(...args) {
+              super(...args);
+              this.happyDOM.abort = () => new Promise(resolve => setTimeout(resolve, 20));
+            }
+          };`,
+        "1.test.js": `// ${VITEST} happy-dom
+          import { test } from "bun:test";
+          test("leaves a timer", () => {
+            setTimeout(() => console.log("timer", typeof window, typeof document), 0);
+          });`,
+        "2.test.js": logEnvironment,
+      });
+      const { stdout, stderr, exitCode } = await bunTest(String(dir), flag);
+      expect(stderr).not.toContain("error:");
+      expect(stdout.filter(line => !line.startsWith("open "))).toEqual([
+        "timer object object",
+        "close happy-dom#1",
+        "2.test.js node ",
+      ]);
+      expect(summary(stderr)).toEqual(["2 pass", "0 fail"]);
+      expect(exitCode).toBe(0);
+    },
+  );
+
+  test("--isolate: jsdom is evaluated once, outside the files' globals", async () => {
     const file = `
       import { expect, test } from "bun:test";
       test("environment", () => {
@@ -1175,7 +1243,7 @@ describe.concurrent("test environment", () => {
       ).toEqual([
         "preload happy-dom#1",
         "1.test.js happy-dom#1",
-        ...(flags.length ? ["preload happy-dom#2", "2.test.js happy-dom#2"] : ["2.test.js happy-dom#1"]),
+        ...(flags.length ? ["preload happy-dom#1", "2.test.js happy-dom#1"] : ["2.test.js happy-dom#1"]),
       ]);
       expect(summary(stderr)).toEqual(["2 pass", "0 fail"]);
       expect(exitCode).toBe(0);
@@ -1849,7 +1917,39 @@ describe.concurrent("test environment with the real", () => {
     },
   );
 
-  // With --isolate the package is loaded into a global that outlives the test files, and the window has that global's classes.
+  // happy-dom's classes extend the Error and Object of the global that the package is loaded into.
+  test.each([[], ["--isolate"], ["--isolate=modules"], ["--parallel=2"]])(
+    "happy-dom: what the window makes is an instance of the file's classes: %s",
+    async (...args) => {
+      const file = `// ${VITEST} happy-dom
+        import { test, expect } from "bun:test";
+
+        test("a DOMException", () => {
+          expect(new DOMException("aborted", "AbortError") instanceof Error).toBe(true);
+          let thrown;
+          try {
+            document.querySelector("###");
+          } catch (error) {
+            thrown = error;
+          }
+          expect(thrown instanceof Error).toBe(true);
+        });
+
+        test("an element", () => {
+          const element = document.createElement("div");
+          expect(element instanceof Object).toBe(true);
+          expect(new Event("click") instanceof Event).toBe(true);
+          expect(document.querySelectorAll("div") instanceof Object).toBe(true);
+        });
+      `;
+      using dir = project({ "1.test.js": file, "2.test.js": file });
+      const { stderr, exitCode } = await bunTest(String(dir), ...args);
+      expect(stderr).not.toContain("error:");
+      expect(summary(stderr)).toEqual(["4 pass", "0 fail"]);
+      expect(exitCode).toBe(0);
+    },
+  );
+
   test.each([[], ["--isolate"], ["--isolate=modules"]])(
     "happy-dom: binary data that Bun makes is an instance of the global classes: %s",
     async (...args) => {

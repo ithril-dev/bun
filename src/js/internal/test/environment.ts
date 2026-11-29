@@ -430,12 +430,12 @@ function open(
   beforeCreating: () => void,
   sharesGlobal = false,
 ) {
-  // With --isolate every file has a new global. Loaded into that, the package would be evaluated and compiled again for each file.
-  const lasting = keep || sharesGlobal ? undefined : lastingCopyOfThisModule();
+  // With --isolate every file has a new global. Loaded into that, the package would be evaluated again for each file.
+  // jsdom makes a realm for each window anyway. happy-dom's classes extend the Error and Object of the global
+  // that the package is loaded into, so it has to be the file's for `instanceof` to hold in the file.
+  const lasting = keep || sharesGlobal || name === "happy-dom" ? undefined : lastingCopyOfThisModule();
   const found = (lasting ? lasting.find : find)(name, file, !keep);
   if (typeof found === "string") return found;
-  // happy-dom's window has the classes of the global that the package is loaded into.
-  if (name === "happy-dom") lasting?.acceptBinaryDataOfTestFiles();
   const { packagePath, requireFromTest } = found;
 
   const id = `${packagePath}\n${optionsText ?? ""}`;
@@ -508,6 +508,21 @@ function enter(name: string, environment: Environment, keep: boolean) {
   }
 
   function leave() {
+    if (keep) return putBackAll();
+    // happy-dom takes a while to close. The file's timers still fire meanwhile, and they expect a window.
+    const closing = environment.close();
+    return $isPromise(closing) ? putBackOnceClosed(closing) : putBackAll();
+  }
+
+  async function putBackOnceClosed(closing: Promise<void>) {
+    try {
+      await closing;
+    } finally {
+      putBackAll();
+    }
+  }
+
+  function putBackAll() {
     let stuck: string | undefined;
     for (let i = 0; i < defined.length; i++) {
       const key = defined[i];
@@ -521,13 +536,11 @@ function enter(name: string, environment: Environment, keep: boolean) {
       // Only an error if the stuck property is still ours, not one the file redefined as non-configurable.
       if (!current || (current.get === ours.get && current.value === ours.value)) stuck ??= key;
     }
-    const closed = keep ? undefined : environment.close();
     if (stuck !== undefined) {
       throw new Error(
         `Cannot tear down the "${name}" test environment: globalThis.${stuck} can no longer be redefined`,
       );
     }
-    return closed;
   }
 
   return teardown;
@@ -667,12 +680,6 @@ function setup(
 }
 
 setup.find = find;
-let acceptsBinaryDataOfTestFiles = false;
-setup.acceptBinaryDataOfTestFiles = () => {
-  if (acceptsBinaryDataOfTestFiles) return;
-  acceptsBinaryDataOfTestFiles = true;
-  acceptBinaryDataOfOtherRealms(globalThis);
-};
 // For internal/test/globals.ts.
 setup.isEnvironmentGlobal = (key: PropertyKey) => originalDescriptors.$has(key as string);
 
