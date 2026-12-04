@@ -1036,6 +1036,73 @@ describe.concurrent("bun test --cache and a module that an earlier test file of 
   );
 });
 
+// With `--isolate=modules` a test file has a module loader of its own, which code that was compiled outside every
+// module does not use: its `import()` goes to the loader of the global, where a module stays for the next files.
+describe.concurrent("bun test --cache and a module that --isolate=modules loads once for all test files", () => {
+  const body = (load: string) => `expect((await ${load}(join(dir, "src", "hidden.ts"))).h).toBe(1);`;
+  const viaFunction = `new Function("p", "return import(p)")`;
+  const hidden = { "src/hidden.ts": "export const h: number = 1;" };
+  const cases: [name: string, body: string, imports: string, files: Record<string, string>, changed: string][] = [
+    ["import() in new Function()", body(viaFunction), "", hidden, "src/hidden.ts"],
+    ["import() in an indirect eval", body(`(0, eval)("p => import(p)")`), "", hidden, "src/hidden.ts"],
+    [
+      "import() in new Function() of a CommonJS package",
+      body("load"),
+      `import { load } from "loader";`,
+      {
+        ...hidden,
+        "package.json": JSON.stringify({ name: "inputs", dependencies: { loader: "1.0.0" } }),
+        "bun.lock": JSON.stringify({ lockfileVersion: 1, workspaces: { "": { name: "inputs" } }, packages: {} }),
+        "node_modules/loader/package.json": JSON.stringify({ name: "loader", version: "1.0.0", main: "index.js" }),
+        "node_modules/loader/index.js": `const load = ${viaFunction}; exports.load = p => load(p);`,
+      },
+      "src/hidden.ts",
+    ],
+    [
+      "what a module that was loaded so imports",
+      body(viaFunction),
+      "",
+      { "src/hidden.ts": `export { h } from "./deep.ts";`, "src/deep.ts": "export const h: number = 1;" },
+      "src/deep.ts",
+    ],
+    [
+      "what a module that was loaded so requires",
+      body(viaFunction),
+      "",
+      { "src/hidden.ts": `export const h = require("./deep.cjs").h;`, "src/deep.cjs": "module.exports = { h: 1 };" },
+      "src/deep.cjs",
+    ],
+  ];
+  // Three files for two workers: two of them run in one process.
+  const modes = [["--isolate=modules"], ["--parallel=2", "--isolate=modules"]];
+
+  test.each(cases.flatMap(([name, ...rest]) => modes.map(args => [name, args, ...rest] as const)))(
+    "%s is an input of every test file %j",
+    async (_, args, body, imports, files, changed) => {
+      using dir = tempDir("test-cache-inputs-loaded-once", {
+        ...project,
+        "a.test.ts": testFile("a", body, imports),
+        "b.test.ts": testFile("b", body, imports),
+        "c.test.ts": testFile("c", body, imports),
+        ...files,
+      });
+      const cwd = String(dir);
+      expect(outcome(await run(cwd, args))).toEqual(stored(["a", "b", "c"]));
+      expect(outcome(await run(cwd, args))).toEqual(hit("a.test.ts", "b.test.ts", "c.test.ts"));
+      writeFileSync(join(cwd, changed), files[changed].replace("1", "2"));
+      const why = `${changed} changed`;
+      expect(outcome(await run(cwd, args))).toEqual({
+        ran: ["a", "b", "c"],
+        cached: [],
+        misses: { "a.test.ts": why, "b.test.ts": why, "c.test.ts": why },
+        unstored: { "a.test.ts": "it did not pass", "b.test.ts": "it did not pass", "c.test.ts": "it did not pass" },
+        skips: {},
+        exitCode: 1,
+      });
+    },
+  );
+});
+
 // `require()` of a `.node` file goes to `process.dlopen()` without asking the module loader.
 describe.concurrent("bun test --cache and a native addon", () => {
   const createRequire = `import { createRequire } from "node:module";`;

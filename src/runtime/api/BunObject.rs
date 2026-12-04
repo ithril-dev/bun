@@ -1575,6 +1575,23 @@ pub(crate) mod environment_variables {
         bun_sys::test_inputs::module(path);
     }
 
+    /// `key` is the key of a module that the loader of a global loads while a test file runs in a module graph of
+    /// its own (`--isolate=modules`). The module stays loaded for the test files after this one, so it is recorded
+    /// as what a file read: that is handed on to them, and a module is not (`TestCache::InputTracker`).
+    #[unsafe(no_mangle)]
+    extern "C" fn Bun__TestInputs__recordSharedModule(key: &bun_core::String) {
+        if !bun_sys::test_inputs::is_recording() {
+            return;
+        }
+        let key = key.to_utf8();
+        let path = bun_core::strings::split_once_char(key.slice(), b'?')
+            .map_or(key.slice(), |(path, _)| path);
+        // A built-in module has a name, not a path.
+        if bun_paths::is_absolute(path) {
+            bun_sys::test_inputs::file(path, bun_sys::test_inputs::Kind::Read);
+        }
+    }
+
     /// `path` is what `process.dlopen()` is about to open: a native addon, also when `require()` loads it.
     #[unsafe(no_mangle)]
     extern "C" fn Bun__TestInputs__recordAddon(path: &bun_core::String) {

@@ -41,6 +41,7 @@
 #include "InternalModuleRegistryConstants.h"
 #include "IsolatedModuleCache.h"
 #include "ModuleGraph.h"
+#include "TestInputs.h"
 #include "../modules/_NativeModule.h"
 
 #include "JSCommonJSExtensions.h"
@@ -245,6 +246,19 @@ static JSValue fetchESMSourceCode(
     BunString* typeAttribute,
     bool onLoadDeclined = false,
     const CodeString* pluginContents = nullptr);
+
+extern "C" void Bun__TestInputs__recordSharedModule(const BunString* key);
+
+// `bun test --cache`. While a test file runs in a module graph (`--isolate=modules`), a load by the global's own
+// loader (`graph` is null) is one that the files after it get without a load: `import()` in code that belongs to
+// no module (`new Function()`, an indirect eval) asks that loader, and so does all that such a module loads.
+static ALWAYS_INLINE void recordModuleOfSharedLoader(Zig::GlobalObject* globalObject, Bun::JSModuleGraph* graph, const BunString* key)
+{
+    if (!graph && TestInputs::isRecording()) [[unlikely]] {
+        if (Bun::testFileModuleGraph(globalObject))
+            Bun__TestInputs__recordSharedModule(key);
+    }
+}
 
 static void waitForOnLoad(Zig::GlobalObject* globalObject, PendingVirtualModuleResult* pendingModule, JSC::JSPromise* promise, const BunPlugin::OnLoad::Matches& matches)
 {
@@ -915,6 +929,7 @@ JSValue fetchCommonJSModule(
     }
 
     BunString specifier = Bun::toString(specifierWtfString);
+    recordModuleOfSharedLoader(globalObject, target->moduleGraph(), &specifier);
 
     bool wasModuleMock = false;
     BunPlugin::OnLoad::Matches onLoad;
@@ -992,6 +1007,7 @@ JSValue fetchCommonJSModuleNonBuiltin(
 {
     JSC::JSModuleLoader* loader = Bun::moduleLoaderOf(globalObject, scope, target->moduleGraph());
     RETURN_IF_EXCEPTION(scope, {});
+    recordModuleOfSharedLoader(globalObject, target->moduleGraph(), specifier);
     if (pluginContents) {
         // The engine refuses what it parses as JavaScript. With a loader of data, the text becomes a module without that.
         THROW_AND_RETURN_IF_CODE_GENERATION_FROM_STRINGS_IS_STRICT(globalObject, scope, {});
@@ -1258,6 +1274,8 @@ static JSValue fetchESMSourceCode(
             return code;
         }
     };
+
+    recordModuleOfSharedLoader(globalObject, graph, specifier);
 
     bool wasModuleMock = false;
     BunPlugin::OnLoad::Matches onLoad;
