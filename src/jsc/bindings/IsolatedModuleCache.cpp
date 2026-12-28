@@ -1,5 +1,6 @@
 #include "IsolatedModuleCache.h"
 #include "BunClientData.h"
+#include "ModuleGraph.h"
 #include "ModuleLoader.h"
 #include "TestInputs.h"
 #include "ZigGlobalObject.h"
@@ -26,6 +27,7 @@ bool IsolatedModuleCache::canUse(JSC::VM&, void* bunVM, const BunString* typeAtt
     return true;
 }
 
+extern "C" bool Bun__VM__isSourceFileUnchanged(void* bunVM, const BunString* key);
 extern "C" uint64_t Bun__hashPluginContents(const EncodedSlice* contents, BunLoaderType loader);
 extern "C" bool Bun__VM__hasGlobalsOfVitest(void* bunVM);
 extern "C" void Bun__TestInputs__recordModule(const BunString* key);
@@ -47,10 +49,19 @@ Zig::SourceProvider* IsolatedModuleCache::lookup(JSC::VM& vm, const WTF::String&
     auto it = cache.find(key);
     if (it == cache.end())
         return nullptr;
-    ASSERT(it->value);
-    auto* provider = static_cast<Zig::SourceProvider*>(it->value.get());
+    auto& source = it->value;
+    ASSERT(source.provider);
+    auto* provider = static_cast<Zig::SourceProvider*>(source.provider.get());
     if (provider->m_madeFromHash != madeFromHash(vm, key, pluginContents))
         return nullptr;
+    if (source.isModuleUnloaded && !pluginContents) [[unlikely]] {
+        BunString borrowedKey = Bun::toString(key);
+        if (!Bun__VM__isSourceFileUnchanged(WebCore::clientData(vm)->bunVM, &borrowedKey)) {
+            cache.remove(it);
+            return nullptr;
+        }
+        source.isModuleUnloaded = false;
+    }
     // `bun test --cache` records a module where it is transpiled, which a hit here skips: the file that
     // gets this provider depends on the module as much as the file that it was transpiled for.
     if (!pluginContents && TestInputs::isRecording()) [[unlikely]] {
@@ -65,7 +76,7 @@ void IsolatedModuleCache::insert(JSC::VM& vm, const WTF::String& key, Zig::Sourc
     if (!isTagCacheable(static_cast<SyntheticModuleType>(provider.m_tag)) || provider.m_dependsOnMoreThanSource)
         return;
     provider.m_madeFromHash = madeFromHash(vm, key, pluginContents);
-    WebCore::clientData(vm)->isolationSourceProviderCache.set(key, &provider);
+    WebCore::clientData(vm)->isolationSourceProviderCache.set(key, IsolatedSource { &provider });
 #if ENABLE(AOT)
     didCacheSource(vm, key, !!pluginContents);
 #endif
@@ -89,6 +100,26 @@ void IsolatedModuleCache::insertIfAbsent(JSC::VM& vm, const WTF::String& key, Zi
 {
     if (!lookup(vm, key, pluginContents))
         insert(vm, key, provider, pluginContents);
+}
+
+void IsolatedModuleCache::didUnloadModule(JSC::VM& vm, const WTF::String& key)
+{
+    auto& cache = WebCore::clientData(vm)->isolationSourceProviderCache;
+    if (auto it = cache.find(key); it != cache.end())
+        it->value.isModuleUnloaded = true;
+}
+
+void IsolatedModuleCache::didUnloadAllModules(JSC::VM& vm)
+{
+    for (auto& source : WebCore::clientData(vm)->isolationSourceProviderCache.values())
+        source.isModuleUnloaded = true;
+}
+
+void IsolatedModuleCache::didLoadInGraph(Zig::GlobalObject* globalObject, JSModuleGraph* graph, const WTF::String& key)
+{
+    // With --isolate=modules each test file has a graph of its own.
+    if (graph && graph != testFileModuleGraph(globalObject))
+        didUnloadModule(JSC::getVM(globalObject), key);
 }
 
 void IsolatedModuleCache::evict(JSC::VM& vm, const WTF::String& key)

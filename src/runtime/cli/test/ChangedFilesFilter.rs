@@ -15,8 +15,6 @@ use bun_core::strings;
 use bun_core::{self, Global, Output, ZBox, env_var, fmt as bun_fmt};
 #[cfg(not(windows))]
 use bun_core::{ZStr, getenv_z};
-#[cfg(windows)]
-use bun_jsc::EventLoopHandle;
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_ptr::Interned;
 #[cfg(not(windows))]
@@ -53,7 +51,7 @@ pub(crate) fn filter<'a>(
     vm: &VirtualMachine,
     test_files: &'a mut [Interned],
     changed_since: &[u8],
-) -> core::result::Result<Result<'a>, crate::Error> {
+) -> Result<'a> {
     let top_level_dir: &[u8] = bun_resolver::fs::FileSystem::get().top_level_dir();
 
     // If this process was restarted by the --watch file watcher, it
@@ -71,7 +69,10 @@ pub(crate) fn filter<'a>(
             Ok(set) => set,
             Err(GitError::GitNotFound) => {
                 Output::err_generic(
-                    "<b>--changed<r> requires <b>git<r> to be installed and in PATH",
+                    bun_core::pretty_str!(
+                        stderr,
+                        "<b>--changed<r> requires <b>git<r> to be installed and in PATH"
+                    ),
                     (),
                 );
                 Global::exit(1);
@@ -84,24 +85,24 @@ pub(crate) fn filter<'a>(
     };
 
     if test_files.is_empty() {
-        return Ok(Result {
+        return Result {
             test_files: &mut test_files[0..0],
             changed_count: changed_files.count(),
             total_tests: 0,
             scan: None,
-        });
+        };
     }
 
     // With a clean working tree and no --watch, nothing can be affected and
     // there is no watcher to seed, so skip the module-graph scan entirely.
     if changed_files.count() == 0 && ctx.debug.hot_reload != HotReload::Watch {
         let total = test_files.len();
-        return Ok(Result {
+        return Result {
             test_files: &mut test_files[0..0],
             changed_count: 0,
             total_tests: total,
             scan: None,
-        });
+        };
     }
 
     let entry_points: Vec<&[u8]> = test_files.iter().map(|p| p.as_bytes()).collect();
@@ -123,12 +124,12 @@ pub(crate) fn filter<'a>(
             );
             Output::flush();
             let total = test_files.len();
-            return Ok(Result {
+            return Result {
                 test_files,
                 changed_count: changed_files.count(),
                 total_tests: total,
                 scan: None,
-            });
+            };
         }
     };
 
@@ -177,12 +178,12 @@ pub(crate) fn filter<'a>(
         }
     }
 
-    Ok(Result {
+    Result {
         test_files: &mut test_files[0..write],
         changed_count: changed_files.count(),
         total_tests: total,
         scan: Some(scan),
-    })
+    }
 }
 
 #[cfg(not(windows))]
@@ -266,7 +267,7 @@ fn consume_watch_trigger() -> Option<StringSet> {
             if !sys::exists(path) {
                 continue;
             }
-            let _ = set.insert(path); // OOM-only Result
+            set.insert(path);
         }
         // If every triggering path was a deletion, fall back to git so the
         // user at least gets the same behaviour as the initial run rather
@@ -430,15 +431,6 @@ fn run_git(git_path: &[u8], cwd: &[u8], args: &[&[u8]]) -> GitResult {
         stderr: spawn_sync::SyncStdio::Buffer,
         stdin: spawn_sync::SyncStdio::Ignore,
         envp: None,
-        // The test command has a JSC VM running; reuse its event loop on
-        // Windows rather than spinning up a MiniEventLoop.
-        #[cfg(windows)]
-        windows: spawn_sync::WindowsOptions {
-            // `init` takes the erased `*mut ()` event-loop pointer
-            // directly, so unwrap it here.
-            loop_: EventLoopHandle::init(VirtualMachine::get().event_loop_ptr()),
-            ..Default::default()
-        },
         ..Default::default()
     }) {
         Ok(p) => p,
@@ -483,7 +475,7 @@ fn append_paths(set: &mut StringSet, git_root: &[u8], stdout: &[u8]) {
         if !sys::exists_z(&abs) {
             continue;
         }
-        let _ = set.insert(&abs); // OOM-only Result
+        set.insert(&abs);
     }
 }
 

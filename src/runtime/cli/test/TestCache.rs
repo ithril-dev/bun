@@ -389,14 +389,7 @@ impl<'a> Inputs<'a> {
     }
 
     fn tsconfig_extends_chain(&self, tsconfig: &[u8]) -> Vec<Box<[u8]>> {
-        let mut unread_log = bun_ast::Log::init();
-        // SAFETY: the resolver and `unread_log` outlive the guard.
-        let _log_scope = unsafe {
-            bun_resolver::Resolver::scoped_log(
-                &raw mut (*self.vm.transpiler.as_ptr()).resolver,
-                core::ptr::NonNull::from(&mut unread_log),
-            )
-        };
+        let _unread_log = self.vm.log.set_for_scope(bun_ast::Log::init());
         (self.vm.transpiler)
             .with_mut(|transpiler| transpiler.resolver.tsconfig_extends_chain(tsconfig))
     }
@@ -664,7 +657,7 @@ fn entries_in(dir: &[u8]) -> Vec<(Box<[u8]>, bun_sys::EntryKind)> {
     };
     let mut iterator = bun_sys::dir_iterator::iterate(dir.fd());
     while let Ok(Some(entry)) = iterator.next() {
-        entries.push((entry.name.slice_u8().into(), entry.kind));
+        entries.push((entry.name.slice_u8().into(), entry.kind()));
     }
     entries
 }
@@ -1962,10 +1955,10 @@ impl Cache {
                                 && let Some(why) =
                                     changed_parts(&before, known, global.parts.iter().chain(&parts))
                             {
-                                bun_core::handle_oom(changed.put(test_file.as_bytes(), why));
+                                changed.put(test_file.as_bytes(), why);
                             }
                             let hashes = parts.map(|part| part.hash);
-                            bun_core::handle_oom(file_parts.put(test_file.as_bytes(), hashes));
+                            file_parts.put(test_file.as_bytes(), hashes);
                             key
                         },
                     )
@@ -1986,7 +1979,7 @@ impl Cache {
                 }
             }
             if let Ok(key) = key {
-                bun_core::handle_oom(keys.put(test_file.as_bytes(), key));
+                keys.put(test_file.as_bytes(), key);
             }
         }
         if explain {

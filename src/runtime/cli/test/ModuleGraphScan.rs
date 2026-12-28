@@ -13,6 +13,7 @@ use bun_bundler::mal_prelude::*;
 use bun_alloc::Arena;
 use bun_bundler::{BundleV2, Transpiler};
 use bun_collections::StringHashMap;
+use bun_collections::string_hash_map::EntryRef;
 use bun_js_parser::ChaiImports;
 use bun_jsc::virtual_machine::VirtualMachine;
 use bun_sha_hmac::SHA256;
@@ -85,7 +86,7 @@ impl ModuleGraphScan {
         // log, and we want the runtime transpiler left untouched for actually
         // executing tests afterward.
         let arena: &'static Arena = crate::cli::cli_arena();
-        let log: &'static mut bun_ast::Log = arena.alloc(bun_ast::Log::new());
+        let log: &'static bun_ast::Log = arena.alloc(bun_ast::Log::new());
 
         let mut scan_transpiler =
             Transpiler::init(arena, log, ctx.args.clone(), Some(vm.transpiler.get().env))
@@ -102,8 +103,18 @@ impl ModuleGraphScan {
         scan_transpiler.options.ignore_module_resolution_errors = true;
         scan_transpiler.options.output_dir = Box::default();
         scan_transpiler.options.tree_shaking = false;
-        scan_transpiler.configure_linker();
+        // A test can set `process.env.NODE_ENV`, so no branch on it is dead.
+        scan_transpiler.options.env.behavior =
+            bun_bundler::options::EnvBehavior::LoadAllWithoutInlining;
+        // The loader is shared with the tests, which must not get `.env.production`.
+        scan_transpiler.options.env.disable_default_env_files = true;
+        scan_transpiler.configure_from_tsconfig();
         let _ = scan_transpiler.configure_defines();
+        // For the cache, `import(`./${process.env.NODE_ENV}.js`)` stays a computed path: which file it loads is up to
+        // the value at run time.
+        if contents == Contents::Ignore {
+            scan_transpiler.define_node_env_in_specifiers();
+        }
         // `Transpiler::init` already projected resolver.opts, so sync only the
         // fields we changed above.
         scan_transpiler.resolver.opts.target = scan_transpiler.options.target;
@@ -121,7 +132,7 @@ impl ModuleGraphScan {
         let bundle = BundleV2::scan_module_graph_from_cli(
             &mut scan_transpiler,
             arena,
-            Some(core::ptr::NonNull::from(&event_loop)),
+            &event_loop,
             entry_points,
         )
         .map_err(|err| Error::Graph(err.name()))?;
@@ -158,10 +169,9 @@ impl ModuleGraphScan {
             }
             // All scanned entry points are absolute, and the resolver emits
             // absolute file paths as well.
-            let first = bun_core::handle_oom(scan.path_to_index.get_or_put(path_text));
-            if !first.found_existing {
+            if let EntryRef::Vacant(first) = scan.path_to_index.entry_ref(path_text) {
                 // An entry point is enqueued first.
-                *first.value_ptr = u32::try_from(idx).unwrap();
+                first.insert(index.get());
             }
             // Copy out of the bundler's arena so the caller can use these paths
             // after the BundleV2 heap is gone.
@@ -181,14 +191,16 @@ impl ModuleGraphScan {
                     notes.untracked = Some(Untracked::DependsOnMoreThanSource);
                 }
             }
-            let errors = (bundle.transpiler.log().msgs.iter())
-                .filter(|msg| msg.kind == bun_ast::Kind::Err)
-                .filter_map(|msg| msg.data.location.as_ref());
-            for location in errors {
-                if let Some(&index) = scan.path_to_index.get(&*location.file) {
-                    scan.notes[index as usize].untracked = Some(Untracked::HasErrors);
+            bundle.transpiler.log().msgs.with_taken(|msgs| {
+                let errors = (msgs.iter())
+                    .filter(|msg| msg.kind == bun_ast::Kind::Err)
+                    .filter_map(|msg| msg.data.location.as_ref());
+                for location in errors {
+                    if let Some(&index) = scan.path_to_index.get(&*location.file) {
+                        scan.notes[index as usize].untracked = Some(Untracked::HasErrors);
+                    }
                 }
-            }
+            });
         }
 
         let named_imports = bundle.graph.ast.items_named_imports();

@@ -2435,10 +2435,12 @@ static EncodedJSValue statementStepRun(VM& vm, JSGlobalObject* globalObject, Thr
     sqlite3_int64 changes = sqlite3_changes64(db);
     sqlite3_int64 rowid = sqlite3_last_insert_rowid(db);
     if (self->useBigInts()) {
-        Bun::putDirectNamed(vm, result, "changes"_s, JSBigInt::createFrom(globalObject, static_cast<int64_t>(changes)));
+        JSValue changesValue = JSBigInt::createFrom(globalObject, static_cast<int64_t>(changes));
         RETURN_IF_EXCEPTION(scope, {});
-        Bun::putDirectNamed(vm, result, "lastInsertRowid"_s, JSBigInt::createFrom(globalObject, static_cast<int64_t>(rowid)));
+        Bun::putDirectNamed(vm, result, "changes"_s, changesValue);
+        JSValue rowidValue = JSBigInt::createFrom(globalObject, static_cast<int64_t>(rowid));
         RETURN_IF_EXCEPTION(scope, {});
+        Bun::putDirectNamed(vm, result, "lastInsertRowid"_s, rowidValue);
     } else {
         Bun::putDirectNamed(vm, result, "changes"_s, jsNumber(static_cast<double>(changes)));
         Bun::putDirectNamed(vm, result, "lastInsertRowid"_s, jsNumber(static_cast<double>(rowid)));
@@ -3516,7 +3518,7 @@ void JSNodeSqliteTagStoreConstructor::finishCreation(VM& vm, JSGlobalObject*, JS
 // synchronously on the JS thread — the returned Promise is resolved before
 // this function returns and the event loop is blocked for the duration.
 // Matching Node's contract would mean dispatching each step to Bun's
-// WorkPool (webcrypto's PhonyWorkQueue is the in-tree precedent).
+// WorkPool.
 //
 // The `progress` callback still fires between each batch of `rate` pages.
 JSC_DEFINE_HOST_FUNCTION(jsNodeSqliteBackup, (JSGlobalObject * globalObject, CallFrame* callFrame))
