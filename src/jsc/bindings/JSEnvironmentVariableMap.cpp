@@ -30,6 +30,7 @@
 #include "BunProcess.h"
 #include "GeneratedDomContext.h"
 #include "SharedEnvStore.h"
+#include "TestInputs.h"
 #include "wtf/NeverDestroyed.h"
 #include "WebCoreJSBuiltins.h"
 
@@ -43,7 +44,7 @@ extern "C" bool Bun__getEnvValue(JSGlobalObject* globalObject, const EncodedSlic
 extern "C" void Bun__setEnvValue(JSGlobalObject* globalObject, const BunString* name, const BunString* value);
 extern "C" bool Bun__Node__ProcessPendingDeprecation;
 extern "C" bool isBunTest;
-extern "C" void Bun__TestInputs__recordEnv(const EncodedSlice* name);
+extern "C" void Bun__TestInputs__recordEnv(const EncodedSlice* name, bool isOfLastingRealm);
 
 namespace Bun {
 
@@ -951,11 +952,22 @@ bool JSSharedEnvMap::deletePropertyByIndex(JSCell* cell, JSGlobalObject* globalO
     return Base::deletePropertyByIndex(cell, globalObject, index);
 }
 
-JSValue createSharedEnvironmentVariablesMap(Zig::GlobalObject* globalObject)
+JSObject* createSharedEnvironmentVariablesMap(Zig::GlobalObject* globalObject)
 {
     VM& vm = globalObject->vm();
     auto* structure = JSSharedEnvMap::createStructure(vm, globalObject, globalObject->objectPrototype());
-    return JSSharedEnvMap::create(vm, structure);
+    JSObject* env = JSSharedEnvMap::create(vm, structure);
+    if (!TestInputs::wrapsEnv()) [[likely]]
+        return env;
+    auto scope = DECLARE_TOP_EXCEPTION_SCOPE(vm);
+    JSObject* recording = recordReadsOfEnvironmentVariables(globalObject, env);
+    if (scope.exception()) [[unlikely]] {
+        // Nothing will say what is read of `env`, so all of it counts as read.
+        (void)scope.tryClearException();
+        Bun__TestInputs__recordEnv(nullptr, true);
+        return env;
+    }
+    return recording;
 }
 
 bool isProcessEnvClassInfo(const JSC::ClassInfo* classInfo)
@@ -1012,7 +1024,7 @@ static RefPtr<SharedEnvStore> ensureSharedEnvStoreForWorker(Zig::GlobalObject* g
     globalObject->m_sharedEnvStore = store.ptr();
 
     // Swap this global's process.env to the shared, write-through variant.
-    auto* shared = createSharedEnvironmentVariablesMap(globalObject).getObject();
+    auto* shared = createSharedEnvironmentVariablesMap(globalObject);
     globalObject->m_processEnvObject.set(vm, globalObject, shared);
 
     auto envIdentifier = JSC::Identifier::fromString(vm, "env"_s);
@@ -1051,7 +1063,7 @@ extern "C" void Bun__SharedEnvStore__join(SharedEnvStore* store, JSGlobalObject*
     auto* globalObject = defaultGlobalObject(lexicalGlobalObject);
     // Publish before creating the view, which resolves its store via the global object.
     globalObject->m_sharedEnvStore = store;
-    globalObject->m_processEnvObject.set(globalObject->vm(), globalObject, createSharedEnvironmentVariablesMap(globalObject).getObject());
+    globalObject->m_processEnvObject.set(globalObject->vm(), globalObject, createSharedEnvironmentVariablesMap(globalObject));
 }
 
 extern "C" JSObject* Bun__ProcessEnv__ifCreated(JSGlobalObject* globalObject) { return defaultGlobalObject(globalObject)->m_processEnvObject.get(); }
@@ -1087,15 +1099,16 @@ extern "C" void Bun__ProcessEnv__createFrom(JSGlobalObject* lexicalGlobalObject,
 JSC_DEFINE_HOST_FUNCTION(jsRecordEnvRead, (JSGlobalObject * globalObject, JSC::CallFrame* callFrame))
 {
     JSValue name = callFrame->argument(0);
+    bool isOfLastingRealm = globalObject == WebCore::clientData(globalObject->vm())->testEnvironmentRealm;
     if (!name.isString()) {
-        Bun__TestInputs__recordEnv(nullptr);
+        Bun__TestInputs__recordEnv(nullptr, isOfLastingRealm);
         return JSValue::encode(jsUndefined());
     }
     auto scope = DECLARE_THROW_SCOPE(globalObject->vm());
     String string = asString(name)->value(globalObject);
     RETURN_IF_EXCEPTION(scope, {});
     EncodedSlice slice = toEncodedSlice(string);
-    Bun__TestInputs__recordEnv(&slice);
+    Bun__TestInputs__recordEnv(&slice, isOfLastingRealm);
     return JSValue::encode(jsUndefined());
 }
 

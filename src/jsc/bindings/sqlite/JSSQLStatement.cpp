@@ -116,6 +116,7 @@ using Bun::SqlitePtr;
 
 // `bun test --cache`: a database file that a test opens is an input of its result.
 extern "C" void Bun__TestInputs__recordDatabase(const char* path);
+extern "C" void Bun__TestInputs__recordExtension(const char* path);
 
 // One-time sqlite3_config() calls. Must run before the FIRST sqlite3_open_v2
 // from EITHER bun:sqlite or node:sqlite (they share one library, and config
@@ -1302,6 +1303,8 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementLoadExtensionFunction, (JSC::JSGlobalObje
     }
 
     SqlitePtr<char> error;
+    if (Bun::TestInputs::isRecording()) [[unlikely]]
+        Bun__TestInputs__recordExtension(extensionPath.legacyCStringPointer());
     int rc = sqlite3_load_extension(db, extensionPath.legacyCStringPointer(), entryPoint.isEmpty() ? nullptr : entryPoint.legacyCStringPointer(), outPtr(error));
 
     // TODO: can we disable loading extensions after this?

@@ -85,6 +85,9 @@ impl Recorded {
 
 struct State {
     recorded: Recorded,
+    /// What was read in the realm that outlives the test files with `--isolate` (the package of a test
+    /// environment). It is read once, so it is an input of every file from then on.
+    lasting: Recorded,
     bytes: usize,
     /// Only what is below one of these is an input.
     roots: Vec<Box<[u8]>>,
@@ -94,6 +97,7 @@ struct State {
 
 static STATE: Mutex<State> = Mutex::new(State {
     recorded: Recorded::new(),
+    lasting: Recorded::new(),
     bytes: 0,
     roots: Vec::new(),
     excluded: Vec::new(),
@@ -118,17 +122,32 @@ pub fn is_recording() -> bool {
     RECORDING.load(Ordering::Relaxed)
 }
 
-/// What was recorded since the last call.
+/// What was recorded since the last call, and what was read once for all files.
 pub fn take() -> Recorded {
     let mut state = STATE.lock();
     state.bytes = 0;
-    core::mem::take(&mut state.recorded)
+    let mut recorded = core::mem::take(&mut state.recorded);
+    for (path, &kind) in &state.lasting.files {
+        let known = recorded.files.entry(path.clone()).or_insert(kind);
+        *known = (*known).max(kind);
+    }
+    (recorded.env).extend(state.lasting.env.iter().cloned());
+    recorded.all_env |= state.lasting.all_env;
+    recorded
 }
 
 #[inline]
 pub fn file(path: &[u8], kind: Kind) {
     if is_recording() {
-        record_file(None, path, Some(kind));
+        record_file(None, path, Some(kind), false);
+    }
+}
+
+/// A module that the realm which outlives the test files loaded: see `State::lasting`.
+#[inline]
+pub fn lasting_file(path: &[u8]) {
+    if is_recording() {
+        record_file(None, path, Some(Kind::Read), true);
     }
 }
 
@@ -136,7 +155,7 @@ pub fn file(path: &[u8], kind: Kind) {
 #[inline]
 pub fn module(path: &[u8]) {
     if is_recording() {
-        record_file(None, path, None);
+        record_file(None, path, None, false);
     }
 }
 
@@ -144,7 +163,7 @@ pub fn module(path: &[u8]) {
 #[inline]
 pub fn file_at(dir: Fd, path: &[u8], kind: Kind) {
     if is_recording() {
-        record_file(Some(dir), path, Some(kind));
+        record_file(Some(dir), path, Some(kind), false);
     }
 }
 
@@ -161,7 +180,15 @@ pub fn env_is_read_by_bun(is_buns: bool) {
 #[inline]
 pub fn env(name: Option<&[u8]>) {
     if is_recording() && !ENV_IS_BUNS.load(Ordering::Relaxed) {
-        record_env(name);
+        record_env(name, false);
+    }
+}
+
+/// As `env`, in the realm that outlives the test files: see `State::lasting`.
+#[inline]
+pub fn lasting_env(name: Option<&[u8]>) {
+    if is_recording() {
+        record_env(name, true);
     }
 }
 
@@ -175,7 +202,7 @@ pub fn did(what: u32) {
 
 /// `kind` is `None` for a module.
 #[cold]
-fn record_file(dir: Option<Fd>, path: &[u8], kind: Option<Kind>) {
+fn record_file(dir: Option<Fd>, path: &[u8], kind: Option<Kind>, is_lasting: bool) {
     // A module that is not a file has a name, not a path.
     if path.is_empty() || (kind.is_none() && !bun_paths::is_absolute(path)) {
         return;
@@ -213,6 +240,9 @@ fn record_file(dir: Option<Fd>, path: &[u8], kind: Option<Kind>) {
         }
         return;
     };
+    if is_lasting {
+        state.lasting.files.insert(absolute.into(), kind);
+    }
     if let Some(known) = state.recorded.files.get_mut(absolute) {
         *known = (*known).max(kind);
         return;
@@ -223,12 +253,16 @@ fn record_file(dir: Option<Fd>, path: &[u8], kind: Option<Kind>) {
 }
 
 #[cold]
-fn record_env(name: Option<&[u8]>) {
+fn record_env(name: Option<&[u8]>, is_lasting: bool) {
     let mut state = STATE.lock();
     let Some(name) = name else {
         state.recorded.all_env = true;
+        state.lasting.all_env |= is_lasting;
         return;
     };
+    if is_lasting && !state.lasting.env.contains(name) {
+        state.lasting.env.insert(name.into());
+    }
     if !state.recorded.env.contains(name) && state.has_room_for(name.len()) {
         state.recorded.env.insert(name.into());
     }

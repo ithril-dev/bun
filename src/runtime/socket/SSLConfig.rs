@@ -321,6 +321,7 @@ fn handle_path(
     } else {
         path.push(name);
     }
+    bun_sys::test_inputs::file(&path, bun_sys::test_inputs::Kind::Read);
     // `push` drops a trailing slash, with which no file opens.
     if name.is_empty()
         || (cfg!(not(windows)) && name.ends_with(b"/"))

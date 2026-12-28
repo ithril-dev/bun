@@ -30,6 +30,7 @@ use bun_core::{Global, Output, env, env_var, strings};
 use bun_io::Write as _;
 use bun_jsc::runtime_transpiler_cache::RuntimeTranspilerCache;
 use bun_jsc::virtual_machine::VirtualMachine;
+use bun_options_types::context::TestEnvironment;
 use bun_paths::Path;
 use bun_ptr::Interned;
 use bun_resolver::fs::FileSystem;
@@ -43,6 +44,7 @@ use crate::cli::test::parallel::runner::{decode_test_case, execution_flags};
 use crate::cli::test_command::{
     CommandLineReporter, TestCaseReport, find_files_of_preloads, junit_file_name,
 };
+use crate::test_runner::environment::Environment;
 use crate::test_runner::execution::Result as TestResult;
 use crate::test_runner::jest::Summary;
 use crate::test_runner::snapshot::snapshot_file_path_of;
@@ -50,7 +52,7 @@ use crate::test_runner::snapshot::snapshot_file_path_of;
 pub(crate) type Key = [u8; SHA256::DIGEST];
 
 /// Bump when what is hashed, or how, changes.
-const KEY_FORMAT: &[u8] = b"bun-test-cache v5";
+const KEY_FORMAT: &[u8] = b"bun-test-cache v6";
 const DEFAULT_SUBDIR: &[u8] = b"@test@";
 
 /// The subdirectory of the cache directory. Bump with `ENTRY_FORMAT`.
@@ -487,6 +489,8 @@ struct RunKey {
     key: Key,
     /// Without one, nothing says which version of a package a file imports.
     has_lockfile: bool,
+    /// That of the test files that name none.
+    environment: Option<TestEnvironment>,
     parts: Vec<Part>,
 }
 
@@ -519,7 +523,10 @@ fn global_key(
     let skips_seed = ctx.test_options.seed_is_drawn && !ctx.test_options.randomize;
     let flags = execution_flags(ctx);
     let mut previous: &[u8] = b"";
-    for flag in flags.iter() {
+    for flag in flags
+        .iter()
+        .chain(ctx.test_options.flags_for_cache.iter().map(|it| &**it))
+    {
         if skips_seed && flag.starts_with(b"--seed=") {
             continue;
         }
@@ -646,6 +653,7 @@ fn global_key(
     Ok(RunKey {
         key: hasher.finish(),
         has_lockfile,
+        environment: ctx.test_options.environment,
         parts,
     })
 }
@@ -841,8 +849,13 @@ fn file_key(
     test_file: &[u8],
     with_files: bool,
 ) -> Result<(Key, [Part; 3]), Uncacheable> {
-    let deps = file_deps(scan, inputs.top_level_dir, test_file)?;
+    let mut deps = file_deps(scan, inputs.top_level_dir, test_file)?;
     deps.require_lockfile(global.has_lockfile)?;
+    if !global.has_lockfile && Environment::of_file(test_file, global.environment).has_window() {
+        return Err("its test environment is a package and there is no lockfile".into());
+    }
+    // The JSX options of the working directory's tsconfig.json hold for a file that no other one covers.
+    (deps.dirs).insert(bun_paths::without_trailing_sep(inputs.top_level_dir).into());
     let configs = inputs.config_files(&deps.dirs)?;
     let snapshot_path = snapshot_file_path_of(test_file);
     let snapshot = inputs.file(&snapshot_path)?;
@@ -2179,7 +2192,10 @@ impl Cache {
         let untracked = [
             (untracked::SPAWN, "spawned a child process"),
             (untracked::SHELL, "ran a shell command"),
-            (untracked::BUILD, "called Bun.build()"),
+            (
+                untracked::BUILD,
+                "called Bun.build() or served an HTML file",
+            ),
             (untracked::COPY, "copied a directory with fs.cp()"),
             (untracked::CC, "compiled C with cc() of bun:ffi"),
             (untracked::TOO_MANY, "read too many files or variables"),

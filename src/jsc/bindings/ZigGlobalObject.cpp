@@ -874,7 +874,7 @@ extern "C" JSC::JSGlobalObject* Zig__GlobalObject__createForTestIsolation(Zig::G
     // write-through process.env) so it doesn't silently leave the tree.
     if (oldGlobal->m_sharedEnvStore) {
         globalObject->m_sharedEnvStore = oldGlobal->m_sharedEnvStore;
-        globalObject->m_processEnvObject.set(vm, globalObject, Bun::createSharedEnvironmentVariablesMap(globalObject).getObject());
+        globalObject->m_processEnvObject.set(vm, globalObject, Bun::createSharedEnvironmentVariablesMap(globalObject));
     }
 
     // The plugin registries hold Strong<> roots into the old realm; owned by the global itself,

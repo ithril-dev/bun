@@ -1465,6 +1465,7 @@ impl PipelineTask {
             //     multi-GB encoded buffer before `maxPixels` even runs.
             // O_NONBLOCK so the open itself can't block on a FIFO.
             let oflags = sys::O::RDONLY | sys::O::NONBLOCK;
+            sys::test_inputs::file(p.as_bytes(), sys::test_inputs::Kind::Read);
             let file = match sys::File::openat(sys::Fd::cwd(), p, oflags, 0) {
                 sys::Result::Ok(f) => f,
                 sys::Result::Err(e) => {

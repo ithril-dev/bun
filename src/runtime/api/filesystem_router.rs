@@ -41,6 +41,7 @@ impl<'a, 'r> Router::ResolverLike for RouterResolver<'a, 'r> {
     }
     #[inline]
     fn read_dir_info_ignore_error(&mut self, path: &[u8]) -> Option<bun_resolver::DirInfoRef> {
+        bun_sys::test_inputs::file(path, bun_sys::test_inputs::Kind::Read);
         if self.1 == Load::FromDisk {
             self.0.bust_dir_cache(path);
         }
@@ -76,6 +77,7 @@ fn load_router(
         FileSystemRouter::bust_dir_cache_with_children(path::without_trailing_sep(&config.dir));
     }
 
+    bun_sys::test_inputs::file(&config.dir, bun_sys::test_inputs::Kind::Read);
     let root_dir_info = match transpiler.with_mut(|t| t.resolver.read_dir_info(&config.dir)) {
         Ok(Some(info)) => info,
         Ok(None) => return Ok(None),

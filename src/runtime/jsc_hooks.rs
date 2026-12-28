@@ -4315,6 +4315,7 @@ fn compile_web_assembly_module_source(
             }
         }
         Some(ModuleSourceBytes::InFile) => {
+            bun_sys::test_inputs::file(path, bun_sys::test_inputs::Kind::Read);
             match contents_in_executable(path, Some(Loader::Wasm), configured_loaders(vm)) {
                 Some((contents, _)) => contents,
                 None => match bun_sys::File::read_from(bun_sys::Fd::cwd(), path) {

@@ -76,7 +76,7 @@ void resetDateCachesAfterTimeZoneChange(JSC::VM&);
 
 // worker_threads SHARE_ENV: a `process.env` whose reads/writes/enumeration go
 // through the SharedEnvStore of the tree its global belongs to.
-JSC::JSValue createSharedEnvironmentVariablesMap(Zig::GlobalObject* globalObject);
+JSC::JSObject* createSharedEnvironmentVariablesMap(Zig::GlobalObject* globalObject);
 
 // True for both process.env implementations that are non-JSFinalObject
 // (JSEnvironmentVariableMap and the file-local JSSharedEnvMap), so structured

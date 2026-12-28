@@ -1361,6 +1361,7 @@ impl<const SSL: bool> NewServer<SSL> {
         let Some(bake_options) = &mut config.bake else {
             return Ok(());
         };
+        bun_sys::test_inputs::did(bun_sys::test_inputs::untracked::BUILD);
         let bundler_options = &mut bake_options.bundler_options;
         let pending_plugins = (bundler_options.plugin_setup.try_swap())
             .and_then(|setup| Some((bundler_options.plugin.take()?, setup)));

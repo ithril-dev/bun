@@ -294,6 +294,7 @@ impl OsJob {
         #[cfg(windows)]
         let env = Some(envp.as_list());
 
+        bun_sys::test_inputs::did(bun_sys::test_inputs::untracked::SPAWN);
         let mut spawned = spawn::spawn_process(&options, argv.as_list(), env)
             .map_err(|err| Failure::Spawn(err.name().as_bytes()))?
             .map_err(|err| Failure::Spawn(err.name()))?;

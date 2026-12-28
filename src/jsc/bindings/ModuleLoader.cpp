@@ -258,16 +258,18 @@ static JSValue fetchESMSourceCode(
     bool onLoadDeclined = false,
     const CodeString* pluginContents = nullptr);
 
-extern "C" void Bun__TestInputs__recordSharedModule(const BunString* key);
+extern "C" void Bun__TestInputs__recordSharedModule(const BunString* key, bool isOfLastingRealm);
 
 // `bun test --cache`. While a test file runs in a module graph (`--isolate=modules`), a load by the global's own
 // loader (`graph` is null) is one that the files after it get without a load: `import()` in code that belongs to
 // no module (`new Function()`, an indirect eval) asks that loader, and so does all that such a module loads.
+// With `--isolate`, the realm that has the package of a test environment outlives the test files as well.
 static ALWAYS_INLINE void recordModuleOfSharedLoader(Zig::GlobalObject* globalObject, Bun::JSModuleGraph* graph, const BunString* key)
 {
     if (!graph && TestInputs::isRecording()) [[unlikely]] {
-        if (Bun::testFileModuleGraph(globalObject))
-            Bun__TestInputs__recordSharedModule(key);
+        bool isOfLastingRealm = globalObject == WebCore::clientData(JSC::getVM(globalObject))->testEnvironmentRealm;
+        if (isOfLastingRealm || Bun::testFileModuleGraph(globalObject))
+            Bun__TestInputs__recordSharedModule(key, isOfLastingRealm);
     }
 }
 

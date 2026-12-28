@@ -197,6 +197,36 @@ describe.concurrent("bun test --cache and a file that a test reads", () => {
     ],
     ["Bun.mmap", `Bun.mmap(join(dir, "data/input.txt"), { shared: false });`, "edit"],
     [
+      "fs.watchFile",
+      `fs.watchFile(join(dir, "data/input.txt"), () => {}); fs.unwatchFile(join(dir, "data/input.txt"));`,
+      "edit",
+    ],
+    // What was read is no image, no certificate and no library: each of these has read it before it says so.
+    ["Bun.Image of a path", `expect(new Bun.Image(join(dir, "data/input.txt")).metadata()).rejects.toThrow();`, "edit"],
+    [
+      "the certificate of Bun.serve by its path",
+      `const file = join(dir, "data/input.txt");
+       expect(() => Bun.serve({ port: 0, fetch: () => new Response(), tls: { certFile: file, keyFile: file } })).toThrow();`,
+      "edit",
+    ],
+    [
+      "loadExtension() of a database",
+      `expect(() => new Database(":memory:").loadExtension(join(dir, "data/input.txt"))).toThrow();`,
+      "edit",
+      `import { Database } from "bun:sqlite";`,
+    ],
+    [
+      "a file of a directory route of Bun.serve",
+      `using server = Bun.serve({ port: 0, routes: { "/files/*": { dir: join(dir, "data") } } });
+       expect((await fetch(new URL("/files/input.txt", server.url))).status).toBe(200);`,
+      "edit",
+    ],
+    [
+      "Bun.FileSystemRouter",
+      `new Bun.FileSystemRouter({ style: "nextjs", dir: join(dir, "data"), fileExtensions: [".txt"] });`,
+      "add nested",
+    ],
+    [
       "require() of a file that is not in the module graph",
       `createRequire(import.meta.url)("./data/input.json");`,
       "edit",
@@ -681,6 +711,100 @@ describe.concurrent("bun test --cache and the environment that a test reads", ()
   });
 });
 
+describe.concurrent("bun test --cache and what outlives a test file with --isolate", () => {
+  test("a variable that is read from the process.env that SHARE_ENV made is an input", async () => {
+    using dir = tempDir("test-cache-inputs-share-env", {
+      ...project,
+      "worker.ts": `postMessage(process.env.FOR_WORKER ?? "unset");`,
+      "a.test.ts": testFile(
+        "a",
+        `const worker = new Worker(join(dir, "worker.ts"), { env: SHARE_ENV });
+         const { promise, resolve, reject } = Promise.withResolvers();
+         worker.on("message", resolve);
+         worker.on("error", reject);
+         expect(await promise).toBeString();
+         await worker.terminate();`,
+        `import { SHARE_ENV, Worker } from "node:worker_threads";`,
+      ),
+      "b.test.ts": testFile("b", `expect(process.env.API_URL).toStartWith("http");`),
+      "c.test.ts": testFile("c", `expect(1).toBe(1);`),
+    });
+    const cwd = String(dir);
+    const env = { API_URL: "http://one", FOR_WORKER: "1" };
+    expect(outcome(await run(cwd, ["--isolate"], env))).toEqual(stored(["a", "b", "c"]));
+    expect(outcome(await run(cwd, ["--isolate"], env))).toEqual(hit("a.test.ts", "b.test.ts", "c.test.ts"));
+    // The first file copied the variables to share them, so it depends on them all.
+    expect(outcome(await run(cwd, ["--isolate"], { ...env, API_URL: "http://two" }))).toEqual({
+      ...stored(["a", "b"]),
+      cached: ["c.test.ts"],
+      misses: { "a.test.ts": "env API_URL changed", "b.test.ts": "env API_URL changed" },
+    });
+  });
+
+  const jsdom = {
+    "bunfig.toml": `[test]\nenvironment = "jsdom"\n`,
+    "node_modules/jsdom/package.json": JSON.stringify({ name: "jsdom", main: "index.js" }),
+    "node_modules/jsdom/index.js": `
+      const flavor = process.env.DOM_FLAVOR;
+      const { shared } = require("../../dom/shared.js");
+      class EventTarget {
+        addEventListener() {}
+        removeEventListener() {}
+      }
+      class Window extends EventTarget {
+        EventTarget = EventTarget;
+        AbortController = class {};
+        AbortSignal = class {};
+        Blob = class {};
+        FormData = class {};
+        location = {};
+        flavor = flavor;
+        shared = shared;
+        document = { defaultView: this };
+        close() {}
+      }
+      exports.JSDOM = class JSDOM {
+        window = new Window();
+      };`,
+    "dom/shared.js": `exports.shared = "one";`,
+    "a.test.ts": testFile("a", `expect(flavor + shared).toBeString();`),
+    "b.test.ts": testFile("b", `expect(flavor + shared).toBeString();`),
+  };
+
+  // The package is loaded once, into a realm of its own, while the first of the files runs.
+  test("what the package of a test environment read is an input of every file after it", async () => {
+    using dir = tempDir("test-cache-inputs-environment", { ...project, ...jsdom, "bun.lock": "{}" });
+    const cwd = String(dir);
+    const env = { DOM_FLAVOR: "sweet" };
+    expect(outcome(await run(cwd, ["--isolate"], env))).toEqual(stored(["a", "b"]));
+    expect(outcome(await run(cwd, ["--isolate"], env))).toEqual(hit("a.test.ts", "b.test.ts"));
+    expect(outcome(await run(cwd, ["--isolate"], { DOM_FLAVOR: "sour" }))).toEqual({
+      ...stored(["a", "b"]),
+      misses: { "a.test.ts": "env DOM_FLAVOR changed", "b.test.ts": "env DOM_FLAVOR changed" },
+    });
+    writeFileSync(join(cwd, "dom/shared.js"), `exports.shared = "two";`);
+    expect(outcome(await run(cwd, ["--isolate"], env))).toEqual({
+      ...stored(["a", "b"]),
+      misses: { "a.test.ts": "dom/shared.js changed", "b.test.ts": "dom/shared.js changed" },
+    });
+  });
+
+  test("a test environment is a package: without a lockfile a file that has one is not cached", async () => {
+    using dir = tempDir("test-cache-inputs-environment-lockfile", {
+      ...project,
+      ...jsdom,
+      "node.test.ts": `// @vitest-environment node\n${testFile("node", `expect(1).toBe(1);`)}`,
+    });
+    const why = "its test environment is a package and there is no lockfile";
+    const result = await run(String(dir));
+    expect({ skips: result.skips, ran: result.ran }).toEqual({
+      skips: { "a.test.ts": why, "b.test.ts": why },
+      ran: ["a", "b", "node"],
+    });
+    expect((await run(String(dir))).cached).toEqual(["node.test.ts"]);
+  });
+});
+
 describe.concurrent("bun test --cache and what it cannot follow", () => {
   test.each(
     (
@@ -698,7 +822,18 @@ describe.concurrent("bun test --cache and what it cannot follow", () => {
           `import { execFileSync } from "node:child_process";`,
         ],
         ["the shell", "await Bun.$`echo shell`.quiet();", "it ran a shell command"],
-        ["Bun.build", `await Bun.build({ entrypoints: [join(dir, "entry.ts")] });`, "it called Bun.build()"],
+        [
+          "Bun.build",
+          `await Bun.build({ entrypoints: [join(dir, "entry.ts")] });`,
+          "it called Bun.build() or served an HTML file",
+        ],
+        ...["true", "false"].map(development => [
+          `an HTML route of Bun.serve, development: ${development}`,
+          `using server = Bun.serve({ port: 0, development: ${development}, routes: { "/": page } });
+           expect((await fetch(server.url)).status).toBe(200);`,
+          "it called Bun.build() or served an HTML file",
+          `import page from "./page.html";`,
+        ]),
         // TinyCC's setjmp/longjmp error handling conflicts with ASan.
         ...(isWindows || isASAN
           ? []
@@ -717,6 +852,7 @@ describe.concurrent("bun test --cache and what it cannot follow", () => {
     using dir = tempDir("test-cache-inputs-untracked", {
       ...project,
       "entry.ts": "export default 1;",
+      "page.html": `<!doctype html><script type="module" src="./entry.ts"></script>`,
       "add.c": "int add(int a, int b) { return a + b; }",
       "t.test.ts": testFile("t", body, imports),
       "plain.test.ts": testFile("plain", "expect(1).toBe(1);"),

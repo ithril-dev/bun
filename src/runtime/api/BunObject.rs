@@ -1520,13 +1520,19 @@ pub(crate) mod environment_variables {
 
     /// `name` is the variable that was read, or `None` when the variables were listed.
     #[unsafe(no_mangle)]
-    extern "C" fn Bun__TestInputs__recordEnv(name: Option<&EncodedSlice<'_>>) {
-        if !bun_sys::test_inputs::is_recording() {
+    extern "C" fn Bun__TestInputs__recordEnv(
+        name: Option<&EncodedSlice<'_>>,
+        is_of_lasting_realm: bool,
+    ) {
+        use bun_sys::test_inputs;
+        if !test_inputs::is_recording() {
             return;
         }
-        match name {
-            Some(name) => bun_sys::test_inputs::env(Some(name.to_utf8().slice())),
-            None => bun_sys::test_inputs::env(None),
+        let name = name.map(|name| name.to_utf8());
+        let name = name.as_ref().map(|name| name.slice());
+        match is_of_lasting_realm {
+            true => test_inputs::lasting_env(name),
+            false => test_inputs::env(name),
         }
     }
 
@@ -1547,7 +1553,10 @@ pub(crate) mod environment_variables {
     /// its own (`--isolate=modules`). The module stays loaded for the test files after this one, so it is recorded
     /// as what a file read: that is handed on to them, and a module is not (`TestCache::InputTracker`).
     #[unsafe(no_mangle)]
-    extern "C" fn Bun__TestInputs__recordSharedModule(key: &bun_core::String) {
+    extern "C" fn Bun__TestInputs__recordSharedModule(
+        key: &bun_core::String,
+        is_of_lasting_realm: bool,
+    ) {
         if !bun_sys::test_inputs::is_recording() {
             return;
         }
@@ -1555,8 +1564,36 @@ pub(crate) mod environment_variables {
         let path = bun_core::strings::split_once_char(key.slice(), b'?')
             .map_or(key.slice(), |(path, _)| path);
         // A built-in module has a name, not a path.
-        if bun_paths::is_absolute(path) {
-            bun_sys::test_inputs::file(path, bun_sys::test_inputs::Kind::Read);
+        if !bun_paths::is_absolute(path) {
+            return;
+        }
+        match is_of_lasting_realm {
+            true => bun_sys::test_inputs::lasting_file(path),
+            false => bun_sys::test_inputs::file(path, bun_sys::test_inputs::Kind::Read),
+        }
+    }
+
+    /// A process of another program is started, or one that was started before is used.
+    #[unsafe(no_mangle)]
+    extern "C" fn Bun__TestInputs__recordSpawn() {
+        bun_sys::test_inputs::did(bun_sys::test_inputs::untracked::SPAWN);
+    }
+
+    /// `path` is what `sqlite3_load_extension()` is about to open. If there is no such file, SQLite tries it with the
+    /// suffix of a library.
+    ///
+    /// # Safety
+    /// `path` is NUL-terminated.
+    #[unsafe(no_mangle)]
+    unsafe extern "C" fn Bun__TestInputs__recordExtension(path: *const core::ffi::c_char) {
+        if !bun_sys::test_inputs::is_recording() {
+            return;
+        }
+        // SAFETY: the caller's contract.
+        let path = unsafe { core::ffi::CStr::from_ptr(path) }.to_bytes();
+        for suffix in ["", std::env::consts::DLL_SUFFIX] {
+            let path = [path, suffix.as_bytes()].concat();
+            bun_sys::test_inputs::file(&path, bun_sys::test_inputs::Kind::Read);
         }
     }
 

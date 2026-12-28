@@ -65,6 +65,7 @@ impl DirectoryRoute {
         debug_assert!(url_prefix.last() == Some(&b'/'));
         debug_assert!(!strings::contains(url_prefix, b"//"));
 
+        bun_sys::test_inputs::file(root, bun_sys::test_inputs::Kind::Stat);
         let root = match File::openat(
             Fd::cwd(),
             root,
@@ -261,6 +262,7 @@ impl DirectoryRoute {
     /// Symlinks resolve as with `openat2(RESOLVE_IN_ROOT)`, whether or not the kernel has it. Windows follows them anywhere.
     fn open_beneath(&self, rel: &[u8]) -> Option<File> {
         let zrel: &bun_core::ZStr = &bun_paths::Path::from(rel);
+        bun_sys::test_inputs::file_at(self.root.fd(), rel, bun_sys::test_inputs::Kind::Read);
         // NONBLOCK so opening a FIFO without a writer cannot block the event loop.
         let flags = bun_sys::O::RDONLY | bun_sys::O::CLOEXEC | bun_sys::O::NONBLOCK;
         #[cfg(not(windows))]

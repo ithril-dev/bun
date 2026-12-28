@@ -8,6 +8,7 @@
 #include "ZigGlobalObject.h"
 #include "GeneratedDomContext.h"
 #include "ErrorCode.h"
+#include "TestInputs.h"
 #include <JavaScriptCore/JSCInlines.h>
 #include <JavaScriptCore/InternalFunction.h>
 #include <JavaScriptCore/FunctionPrototype.h>
@@ -21,6 +22,7 @@ static JSC_DECLARE_HOST_FUNCTION(constructWebView);
 static JSC_DECLARE_HOST_FUNCTION(jsWebViewConstructorCloseAll);
 
 extern "C" void Bun__WebView__closeAllForTermination();
+extern "C" void Bun__TestInputs__recordSpawn();
 extern "C" size_t Bun__Feature__webview_chrome;
 extern "C" size_t Bun__Feature__webview_webkit;
 
@@ -102,6 +104,9 @@ JSC_DEFINE_HOST_FUNCTION(jsWebViewConstructorCloseAll, (JSGlobalObject*, CallFra
 JSC_DEFINE_HOST_FUNCTION_WITH_ATTRIBUTES(constructWebView, __attribute__((minsize)), (JSGlobalObject * globalObject, CallFrame* callFrame))
 {
     BUN_REMOVABLE_HOST_FUNCTION_DEFINITION(WebView, constructWebView);
+    // Here and not where the browser is spawned: the views of all test files share one.
+    if (TestInputs::isRecording()) [[unlikely]]
+        Bun__TestInputs__recordSpawn();
     VM& vm = globalObject->vm();
     auto scope = DECLARE_THROW_SCOPE(vm);
 

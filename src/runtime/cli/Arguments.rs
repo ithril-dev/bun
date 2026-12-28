@@ -1992,6 +1992,7 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
         compile_options::parse_runtime_flags(cmd, &args, ctx);
         if cmd == CommandTag::TestCommand {
             flags_for_test_workers(&args, &mut ctx.test_options.flags_for_workers);
+            flags_for_test_cache(&args, &mut ctx.test_options.flags_for_cache);
         }
     }
 
@@ -2178,38 +2179,54 @@ pub(crate) fn parse(cmd: CommandTag, ctx: Context<'_>) -> crate::Result<api::Tra
     Ok(opts)
 }
 
-/// The flags that `parse` acts on at once, so `build_worker_argv` in `test/parallel/runner.rs` finds them in no option.
+/// Appends the flags that were given to `$flags`, each as one word.
+macro_rules! forward_flags {
+    ($args:ident, $flags:ident; $($method:ident: $($name:literal)*;)*) => {$($(
+        forward_flags!(@ $args, $flags, $method $name);
+    )*)*};
+    (@ $args:ident, $flags:ident, flag $name:literal) => {
+        if $args.flag($name) {
+            $flags.push(Box::from(&$name[..]));
+        }
+    };
+    (@ $args:ident, $flags:ident, option $name:literal) => {
+        if let Some(value) = $args.option($name) {
+            $flags.push([&$name[..], b"=", value].concat().into());
+        }
+    };
+    (@ $args:ident, $flags:ident, options $name:literal) => {
+        for value in $args.options($name) {
+            $flags.push([&$name[..], b"=", value].concat().into());
+        }
+    };
+}
+
+/// The flags that `parse` acts on at once, so `execution_flags` in `test/parallel/runner.rs` finds them in no option.
 #[cold]
 #[inline(never)]
 fn flags_for_test_workers(args: &clap::Args<clap::Help>, flags: &mut Vec<Box<[u8]>>) {
     bun_removable_features::removable_definition!(TestCommand, flags_for_test_workers);
-    macro_rules! forward {
-        ($($method:ident: $($name:literal)*;)*) => {$($(
-            forward!(@ $method $name);
-        )*)*};
-        (@ flag $name:literal) => {
-            if args.flag($name) {
-                flags.push(Box::from(&$name[..]));
-            }
-        };
-        (@ option $name:literal) => {
-            if let Some(value) = args.option($name) {
-                flags.push([&$name[..], b"=", value].concat().into());
-            }
-        };
-        (@ options $name:literal) => {
-            for value in args.options($name) {
-                flags.push([&$name[..], b"=", value].concat().into());
-            }
-        };
-    }
-    forward! {
+    forward_flags! { args, flags;
         flag: b"--insecure-http-parser" b"--experimental-stream-iter" b"--expose-internals"
             b"--no-deprecation" b"--throw-deprecation" b"--trace-deprecation" b"--pending-deprecation"
             b"--no-warnings" b"--trace-warnings" b"--zero-fill-buffers";
         option: b"--console-depth" b"--max-http-header-size" b"--redirect-warnings" b"--title"
             b"--unhandled-rejections" b"--user-agent";
         options: b"--disable-warning";
+    }
+}
+
+/// The flags that change what a test file sees and that a `--parallel` worker does not get. `--cache` has them in its
+/// key beside those of `execution_flags`.
+#[cold]
+#[inline(never)]
+fn flags_for_test_cache(args: &clap::Args<clap::Help>, flags: &mut Vec<Box<[u8]>>) {
+    bun_removable_features::removable_definition!(TestCommand, flags_for_test_cache);
+    forward_flags! { args, flags;
+        flag: b"--expose-gc" b"--no-install" b"-i" b"--prefer-offline" b"--prefer-latest"
+            b"--tls-min-v1.0" b"--tls-min-v1.1" b"--tls-min-v1.2" b"--tls-min-v1.3" b"--tls-max-v1.2" b"--tls-max-v1.3";
+        option: b"--port" b"--origin" b"--install" b"--stack-trace-limit" b"--tls-keylog"
+            b"--network-family-autoselection-attempt-timeout";
     }
 }
 

@@ -161,6 +161,7 @@ impl JSBundleCompletionTask {
         owner: BuildOwner,
         call: Option<u64>,
     ) {
+        bun_sys::test_inputs::did(bun_sys::test_inputs::untracked::BUILD);
         let vm = global_this.bun_vm();
         let plugins = match &owner {
             BuildOwner::Promise { plugins, .. } => plugins.as_ref().map(OwnedPlugin::as_non_null),

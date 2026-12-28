@@ -373,6 +373,8 @@ pub struct TestOptions {
     pub test_worker: bool,
     /// Flags of the command line that go into the argv of each `--parallel` worker as they are.
     pub flags_for_workers: Vec<Box<[u8]>>,
+    /// Flags of the command line that are in the key of `--cache` and that no worker gets.
+    pub flags_for_cache: Vec<Box<[u8]>>,
     /// `bun test --changed[=<since>]`. When set, only test files whose
     /// module graph reaches a file changed according to git are run.
     /// None = flag not passed. "" = compare against uncommitted changes.
@@ -533,6 +535,7 @@ impl Default for TestOptions {
             parallel_delay_ms: None,
             test_worker: false,
             flags_for_workers: Vec::new(),
+            flags_for_cache: Vec::new(),
             changed: None,
             cache: None,
             cache_env: Vec::new(),

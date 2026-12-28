@@ -651,6 +651,12 @@ describe.concurrent("bun test --cache replay", () => {
     expect(takeRan(cwd)).toEqual(["alpha", "beta"]);
     expect(timeout.exitCode).toBe(0);
 
+    // A `--parallel` worker does not get the first two: `flags_for_test_cache`.
+    for (const flag of ["--expose-gc", "--tls-min-v1.3", "--no-deprecation"]) {
+      await run(cwd, ["--cache", flag]);
+      expect({ flag, ran: takeRan(cwd) }).toEqual({ flag, ran: ["alpha", "beta"] });
+    }
+
     const plain = await run(cwd);
     expect(takeRan(cwd)).toEqual([]);
     expect(plain.exitCode).toBe(0);
@@ -1403,6 +1409,29 @@ describe.concurrent("bun test --cache and configuration files", () => {
     expect(after.exitCode).toBe(0);
   });
 
+  test("the JSX options of the working directory's tsconfig.json are an input of a test file outside it", async () => {
+    using dir = tempDir("test-cache-tsconfig-of-cwd", {
+      "bun.lock": JSON.stringify({ lockfileVersion: 1, workspaces: { "": { name: "root" } }, packages: {} }),
+      "package.json": JSON.stringify({ name: "root" }),
+      "app/tsconfig.json": JSON.stringify({ compilerOptions: { jsx: "react", jsxFactory: "one" } }),
+      "other/a.test.tsx": `
+        import { expect, test } from "bun:test";
+        const one = () => 1, two = () => 2;
+        test("a", () => expect(<div />).toBe(1));
+      `,
+    });
+    const cwd = join(String(dir), "app");
+    const args = ["--cache", "../other/a.test.tsx"];
+    const env = { BUN_TEST_CACHE_DIR: join(String(dir), "cache") };
+    expect((await run(cwd, args, env)).exitCode).toBe(0);
+    const again = await run(cwd, args, env);
+    expect(again.stderr).toContain("(1 cached)");
+    writeFileSync(join(cwd, "tsconfig.json"), JSON.stringify({ compilerOptions: { jsx: "react", jsxFactory: "two" } }));
+    const changed = await run(cwd, args, env);
+    expect(changed.stderr).toContain("1 fail");
+    expect(changed.exitCode).toBe(1);
+  });
+
   test("a change to the file of --tsconfig-override, or to what it extends, runs every file again", async () => {
     using dir = tempDir("test-cache-tsconfig-override", {
       ...loggedFixture,
@@ -1647,6 +1676,11 @@ describe.concurrent("bun test --cache and what it cannot follow", () => {
       "import() or require() of a computed specifier in loader.ts",
     ],
     [
+      "import() of a path with NODE_ENV, which a test can set",
+      "try { await import(`./plugin.${process.env.NODE_ENV}.ts`); } catch {}",
+      "import() or require() of a computed specifier in loader.ts",
+    ],
+    [
       "require() of a variable",
       `const name = "./plugin"; require(name);`,
       "import() or require() of a computed specifier in loader.ts",
@@ -1693,6 +1727,7 @@ describe.concurrent("bun test --cache and what it cannot follow", () => {
   test.each([
     ["import() of a string", `await import("./plugin");`],
     ["require() of a string", `require("./plugin");`],
+    ["import() in a branch on NODE_ENV", `if (process.env.NODE_ENV === "production") await import("./plugin");`],
     ["import() of a string chosen by a condition", `await import(process.env.NEVER ? "./plugin" : "./plugin");`],
   ])("%s is followed: a change to the module runs the file", async (_, statement) => {
     using dir = tempDir("test-cache-literal", computed(statement));

@@ -765,6 +765,7 @@ impl Arguments {
     }
 
     pub(crate) fn create_stat_watcher(self) -> JSValue {
+        bun_sys::test_inputs::file(self.path.slice(), bun_sys::test_inputs::Kind::Stat);
         StatWatcher::init(&self)
     }
 }
