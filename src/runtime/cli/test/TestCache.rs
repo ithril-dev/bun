@@ -2219,7 +2219,13 @@ impl Cache {
     }
 
     fn env_state(&self, name: &[u8]) -> Box<[u8]> {
-        match self.env.get(name) {
+        // On Windows `process.env.Path` is `PATH`.
+        let value = match cfg!(windows) {
+            true => (self.env.iter())
+                .find_map(|(known, value)| known.eq_ignore_ascii_case(name).then_some(value)),
+            false => self.env.get(name),
+        };
+        match value {
             Some(value) => hex_state("set:", &hash_value(value)),
             None => Box::from(&b"unset"[..]),
         }

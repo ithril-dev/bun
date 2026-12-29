@@ -664,6 +664,17 @@ function records(cwd: string): Record<string, string> {
 describe.concurrent("bun test --cache and the environment that a test reads", () => {
   const reads = (expression: string) => testFile("t", `expect(${expression}).not.toBe("never");`);
 
+  test.skipIf(!isWindows)("a variable that is read with other capitals is the same variable", async () => {
+    using dir = tempDir("test-cache-inputs-env-capitals", {
+      ...project,
+      "t.test.ts": reads("process.env.Api_Url"),
+    });
+    const cwd = String(dir);
+    expect(outcome(await run(cwd, [], { API_URL: "http://one" }))).toEqual(stored(["t"]));
+    expect(outcome(await run(cwd, [], { API_URL: "http://one" }))).toEqual(hit("t.test.ts"));
+    expect((await run(cwd, [], { API_URL: "http://two" })).ran).toEqual(["t"]);
+  });
+
   test.each([
     ["process.env.NAME", "process.env.API_URL"],
     ["process.env[name]", `process.env["API" + "_URL"]`],
