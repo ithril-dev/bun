@@ -1115,6 +1115,7 @@ impl Archive {
                 Contents::from_js(global, data_arg, &options, expected)?
             }
         };
+        bun_sys::test_inputs::write_begins(&path, true);
         Ok(Task::start(&cx, contents, Operation::Write { path }, None))
     }
 
@@ -1178,6 +1179,7 @@ impl Archive {
             restores_times = (options_arg.get_boolean_strict(global, "mtime")?).unwrap_or(true);
         }
 
+        bun_sys::test_inputs::write_begins(&path, true);
         let operation = Operation::Extract {
             path,
             globs,

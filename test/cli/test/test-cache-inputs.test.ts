@@ -550,7 +550,8 @@ import { Database } from "bun:sqlite";`,
     writeFileSync(join(cwd, "node_modules/dep/data.txt"), "installed, edited");
     expect(outcome(await run(cwd))).toEqual(hit("t.test.ts"));
     const lists = Object.values(records(cwd));
-    expect(lists).toEqual([expect.not.stringContaining("\ninput ")]);
+    // The test writes `ran.log` in the project.
+    expect(lists.map(list => list.match(/^input .*$/gm))).toEqual([["input access dir:rwx ."]]);
   });
 
   test("a file that the test writes and then reads keeps its result from being stored", async () => {
@@ -2051,6 +2052,827 @@ describe.concurrent("bun test --cache and [test] cacheInputs, cacheExclude", () 
   });
 });
 
+// These and the next two groups hold scenarios from Greg Nagy's test suite for oven-sh/bun#49703, told for this cache.
+describe.concurrent("bun test --cache and what decides what a test finds at a path", () => {
+  type Case = {
+    files?: Record<string, string>;
+    body: string;
+    imports?: string;
+    setup?: (cwd: string) => void;
+    change: (cwd: string) => void;
+    /** Why the test file runs again. */
+    miss: string;
+    /** With the change, the test fails. */
+    fails?: true;
+    /** It needs a user whom permissions bind. */
+    permissions?: true;
+    /** It makes symbolic links, or needs what else Windows does not have. */
+    posix?: true;
+  };
+  const isRoot = process.getuid?.() === 0;
+  const data = { "data/a.txt": "one" };
+  const edit = (path: string, text: string) => (cwd: string) => writeFileSync(join(cwd, path), text);
+  /** `outside` is a directory that is not in the project, for as long as `body` runs. */
+  const outside = (body: string) => `
+    const outside = fs.mkdtempSync(join(os.tmpdir(), "test-cache-outside-"));
+    try { ${body} } finally { fs.rmSync(outside, { recursive: true, force: true }); }`;
+  const link = `fs.symlinkSync(join(dir, "data"), join(outside, "link"));`;
+  const taken = (cwd: string) => mkdirSync(join(cwd, "data/name"));
+  const locked = (cwd: string) => chmodSync(join(cwd, "data"), 0o555);
+  const unlocked = (cwd: string) => chmodSync(join(cwd, "data"), 0o755);
+
+  const cases: Record<string, Case> = {
+    // A link that is not in the project, to a file that is.
+    "readFile through a link from outside": {
+      body: outside(`${link} fs.readFileSync(join(outside, "link/a.txt"), "utf8");`),
+      change: edit("data/a.txt", "two"),
+      miss: "data/a.txt changed",
+      posix: true,
+    },
+    "readFile through a chain of links, one of them relative and one renamed": {
+      body: outside(`
+        ${link}
+        fs.symlinkSync("link/a.txt", join(outside, "second"));
+        fs.symlinkSync(join(outside, "second"), join(outside, "third"));
+        fs.renameSync(join(outside, "third"), join(outside, "fourth"));
+        await fs.promises.readFile(join(outside, "fourth"));`),
+      change: edit("data/a.txt", "two"),
+      miss: "data/a.txt changed",
+      posix: true,
+    },
+    "readdir through a link from outside": {
+      body: outside(`${link} fs.readdirSync(join(outside, "link"));`),
+      change: edit("data/b.txt", ""),
+      miss: "data changed",
+      posix: true,
+    },
+    "Bun.file through a link from outside": {
+      body: outside(`${link} await Bun.file(join(outside, "link/a.txt")).text();`),
+      change: edit("data/a.txt", "two"),
+      miss: "data/a.txt changed",
+      posix: true,
+    },
+    "exists through a link from outside": {
+      body: outside(`${link} fs.existsSync(join(outside, "link/none.txt"));`),
+      change: edit("data/none.txt", ""),
+      miss: "data/none.txt changed",
+      posix: true,
+    },
+    "a link of the project that a link from outside leads to": {
+      setup: cwd => symlinkSync("data", join(cwd, "via")),
+      files: { ...data, "other/a.txt": "one" },
+      body: outside(`
+        fs.symlinkSync(join(dir, "via"), join(outside, "link"));
+        fs.readFileSync(join(outside, "link/a.txt"));`),
+      change: cwd => {
+        rmSync(join(cwd, "via"));
+        symlinkSync("other", join(cwd, "via"));
+      },
+      miss: "via changed",
+      posix: true,
+    },
+    "a hard link outside": {
+      body: outside(`fs.linkSync(join(dir, "data/a.txt"), join(outside, "a.txt"));`),
+      change: edit("data/a.txt", "two"),
+      miss: "data/a.txt changed",
+      // The directory for temporary files can be on another drive.
+      posix: true,
+    },
+    "a workspace package that node_modules links to": {
+      files: { "bun.lock": "", "node_modules/.keep": "", "packages/lib/data.txt": "one" },
+      setup: cwd => symlinkSync("../packages/lib", join(cwd, "node_modules/lib")),
+      body: `fs.readFileSync(join(dir, "node_modules/lib/data.txt"));`,
+      change: edit("packages/lib/data.txt", "two"),
+      miss: "packages/lib/data.txt changed",
+      posix: true,
+    },
+    // After a link to a directory, `..` is the directory that holds what the link leads to.
+    ...Object.fromEntries(
+      [
+        ["readFile", `fs.readFileSync("link/../a.txt", "utf8")`],
+        ["fs.promises.readFile", `await fs.promises.readFile(dir + "/link/../a.txt", "utf8")`],
+        ["Bun.file", `await Bun.file("link/../a.txt").text()`],
+      ].map(([name, expression]): [string, Case] => [
+        `${name} of a path with .. after a link`,
+        {
+          files: { "a.txt": "beside the link", "real/a.txt": "one", "real/deep/.keep": "" },
+          setup: cwd => symlinkSync("real/deep", join(cwd, "link")),
+          body: `expect(${expression}).not.toContain("beside");`,
+          change: edit("real/a.txt", "two"),
+          miss: "real/a.txt changed",
+          posix: true,
+        },
+      ]),
+    ),
+    // Permissions.
+    "stat().mode": {
+      body: `fs.statSync(join(dir, "data/a.txt")).mode;`,
+      setup: cwd => chmodSync(join(cwd, "data/a.txt"), 0o644),
+      change: cwd => chmodSync(join(cwd, "data/a.txt"), 0o600),
+      miss: "the mode of data/a.txt changed",
+      posix: true,
+    },
+    "access(W_OK)": {
+      body: `fs.accessSync(join(dir, "data/a.txt"), fs.constants.W_OK);`,
+      change: cwd => chmodSync(join(cwd, "data/a.txt"), 0o444),
+      miss: "the access to data/a.txt changed",
+      fails: true,
+      permissions: true,
+    },
+    "a file that cannot be read any more": {
+      body: `fs.readFileSync(join(dir, "data/a.txt"));`,
+      change: cwd => chmodSync(join(cwd, "data/a.txt"), 0),
+      miss: "data/a.txt changed",
+      fails: true,
+      permissions: true,
+    },
+    "a directory in which nothing can be written any more": {
+      body: `fs.writeFileSync(join(dir, "data/new.txt"), ""); fs.unlinkSync(join(dir, "data/new.txt"));`,
+      change: locked,
+      miss: "the access to data changed",
+      fails: true,
+      permissions: true,
+    },
+    // A write that fails says why, by what is there and by who may write.
+    "writeFile that fails": {
+      setup: cwd => chmodSync(join(cwd, "data/a.txt"), 0o444),
+      body: `expect(() => fs.writeFileSync(join(dir, "data/a.txt"), "")).toThrow("EACCES");`,
+      change: cwd => chmodSync(join(cwd, "data/a.txt"), 0o644),
+      miss: "the access to data/a.txt changed",
+      fails: true,
+      permissions: true,
+    },
+    "Bun.write that fails": {
+      setup: cwd => chmodSync(join(cwd, "data/a.txt"), 0o444),
+      body: `await expect(Bun.write(join(dir, "data/a.txt"), "two")).rejects.toThrow("EACCES");`,
+      change: cwd => chmodSync(join(cwd, "data/a.txt"), 0o644),
+      miss: "the access to data/a.txt changed",
+      fails: true,
+      permissions: true,
+    },
+    "Bun.Archive.write that fails": {
+      setup: cwd => chmodSync(join(cwd, "data/a.txt"), 0o444),
+      body: `await expect(Bun.Archive.write(join(dir, "data/a.txt"), { "in.txt": "" })).rejects.toThrow();`,
+      change: cwd => chmodSync(join(cwd, "data/a.txt"), 0o644),
+      miss: "the access to data/a.txt changed",
+      fails: true,
+      permissions: true,
+    },
+    "extract() that fails": {
+      setup: locked,
+      body: `await expect(new Bun.Archive({ "in.txt": "" }).extract(join(dir, "data"))).rejects.toThrow();`,
+      change: unlocked,
+      miss: "the access to data changed",
+      fails: true,
+      permissions: true,
+    },
+    "rm that fails": {
+      setup: locked,
+      body: `expect(() => fs.rmSync(join(dir, "data/a.txt"))).toThrow("EACCES");`,
+      change: unlocked,
+      miss: "the access to data changed",
+      fails: true,
+      permissions: true,
+    },
+    "delete() of a Bun.file that fails": {
+      setup: locked,
+      body: `await expect(Bun.file(join(dir, "data/a.txt")).delete()).rejects.toThrow("EACCES");`,
+      change: unlocked,
+      miss: "the access to data changed",
+      fails: true,
+      permissions: true,
+    },
+    "a write into a directory that is not there": {
+      body: `expect(() => fs.writeFileSync(join(dir, "data/none/a.txt"), "")).toThrow("ENOENT");`,
+      change: cwd => mkdirSync(join(cwd, "data/none")),
+      miss: "the access to data/none changed",
+      fails: true,
+    },
+    "rmdir of a directory that is not empty": {
+      body: `expect(() => fs.rmdirSync(join(dir, "data"))).toThrow();`,
+      change: cwd => rmSync(join(cwd, "data/a.txt")),
+      miss: "data changed",
+      fails: true,
+    },
+    "mkdir of a directory that is there": {
+      body: `expect(() => fs.mkdirSync(join(dir, "data"))).toThrow("EEXIST");`,
+      change: cwd => rmSync(join(cwd, "data"), { recursive: true }),
+      miss: "data changed",
+      fails: true,
+    },
+    // A name that had to be free. The test removes what it made.
+    ...Object.fromEntries(
+      [
+        ["mkdir", `fs.mkdirSync(name); fs.rmdirSync(name);`],
+        ["writeFile with wx", `fs.writeFileSync(name, "", { flag: "wx" }); fs.unlinkSync(name);`],
+        ["open with wx", `fs.closeSync(fs.openSync(name, "wx")); fs.unlinkSync(name);`],
+        ["link", `fs.linkSync(join(dir, "data/a.txt"), name); fs.unlinkSync(name);`],
+        [
+          "copyFile with COPYFILE_EXCL",
+          `fs.copyFileSync(join(dir, "data/a.txt"), name, fs.constants.COPYFILE_EXCL); fs.unlinkSync(name);`,
+        ],
+        ...(isWindows ? [] : [["symlink", `fs.symlinkSync("anything", name); fs.unlinkSync(name);`]]),
+      ].map(([name, body]): [string, Case] => [
+        `${name} under a name that is free`,
+        {
+          body: `const name = join(dir, "data/name"); ${body}`,
+          change: taken,
+          miss: "data/name changed",
+          fails: true,
+        },
+      ]),
+    ),
+    "mkdir in a directory that mkdir with recursive found": {
+      body: `
+        fs.mkdirSync(join(dir, "data"), { recursive: true });
+        fs.mkdirSync(join(dir, "data/name"));
+        fs.rmdirSync(join(dir, "data/name"));`,
+      change: taken,
+      miss: "data/name changed",
+      fails: true,
+    },
+    "mkdir where a link leads nowhere": {
+      body: `fs.mkdirSync(join(dir, "data/name")); fs.rmdirSync(join(dir, "data/name"));`,
+      change: cwd => symlinkSync("nowhere", join(cwd, "data/name")),
+      miss: "data/name changed",
+      fails: true,
+      posix: true,
+    },
+    // What else is asked of a path.
+    "a prefix of mkdtemp is not what is made with it": {
+      files: { "run-old/a.txt": "one" },
+      body: `
+        fs.rmSync(fs.mkdtempSync(join(dir, "run-")), { recursive: true });
+        fs.readFileSync(join(dir, "run-old/a.txt"));`,
+      change: edit("run-old/a.txt", "two"),
+      miss: "run-old/a.txt changed",
+    },
+    "an extension that a :memory: database loads": {
+      files: { "ext.so": "one", "ext.so.so": "" },
+      body: `expect(() => new Database(":memory:").loadExtension(join(dir, "ext.so"))).toThrow();`,
+      imports: `import { Database } from "bun:sqlite";`,
+      change: edit("ext.so", "two"),
+      miss: "ext.so changed",
+    },
+  };
+  for (const [name, it] of Object.entries(cases)) {
+    const skips = (isWindows && (it.posix || it.permissions)) || (isRoot && it.permissions);
+    test.skipIf(!!skips)(name, async () => {
+      using dir = tempDir("test-cache-finds", {
+        ...project,
+        ...(it.files ?? data),
+        "t.test.ts": testFile("t", it.body, `import os from "node:os"; ${it.imports ?? ""}`),
+      });
+      const cwd = String(dir);
+      try {
+        it.setup?.(cwd);
+        expect(outcome(await run(cwd))).toEqual(stored(["t"]));
+        expect(outcome(await run(cwd))).toEqual(hit("t.test.ts"));
+        it.change(cwd);
+        expect(outcome(await run(cwd))).toEqual({
+          ...stored(["t"]),
+          misses: { "t.test.ts": it.miss },
+          ...(it.fails && { unstored: { "t.test.ts": "it did not pass" }, exitCode: 1 }),
+        });
+      } finally {
+        // For the removal of the directory.
+        if (it.permissions && existsSync(join(cwd, "data"))) unlocked(cwd);
+      }
+    });
+  }
+
+  test.skipIf(!isWindows)("on Windows a .. after a link to a directory is the one that holds the link", async () => {
+    using dir = tempDir("test-cache-finds-junction", {
+      ...project,
+      "a.txt": "one",
+      "real/a.txt": "behind the link",
+      "real/deep/.keep": "",
+      "t.test.ts": testFile("t", `expect(fs.readFileSync("link/../a.txt", "utf8")).not.toContain("behind");`),
+    });
+    const cwd = String(dir);
+    symlinkSync(join(cwd, "real", "deep"), join(cwd, "link"), "junction");
+    expect(outcome(await run(cwd))).toEqual(stored(["t"]));
+    writeFileSync(join(cwd, "real/a.txt"), "edited behind the link");
+    expect(outcome(await run(cwd))).toEqual(hit("t.test.ts"));
+    writeFileSync(join(cwd, "a.txt"), "two");
+    expect(outcome(await run(cwd))).toEqual({ ...stored(["t"]), misses: { "t.test.ts": "a.txt changed" } });
+  });
+
+  test.skipIf(!isWindows)("on Windows a file is one input however its path is written", async () => {
+    using dir = tempDir("test-cache-finds-spelling", {
+      ...project,
+      "a.txt": "one",
+      "t.test.ts": testFile(
+        "t",
+        `const path = join(dir, "a.txt");
+         const drive = path[0] === path[0].toLowerCase() ? path[0].toUpperCase() : path[0].toLowerCase();
+         fs.readFileSync(drive + path.slice(1));
+         fs.readFileSync(path.replaceAll("\\\\", "/"));`,
+      ),
+    });
+    const cwd = String(dir);
+    expect(outcome(await run(cwd))).toEqual(stored(["t"]));
+    expect(outcome(await run(cwd))).toEqual(hit("t.test.ts"));
+    writeFileSync(join(cwd, "a.txt"), "two");
+    expect(outcome(await run(cwd))).toEqual({ ...stored(["t"]), misses: { "t.test.ts": "a.txt changed" } });
+  });
+
+  test("a name that had to be free and is not free after the run keeps the result from being stored", async () => {
+    using dir = tempDir("test-cache-finds-left", {
+      ...project,
+      "t.test.ts": testFile("t", `fs.mkdirSync(join(dir, "made"));`),
+    });
+    const cwd = String(dir);
+    const first = await run(cwd);
+    expect(first.unstored).toEqual({ "t.test.ts": "it made made where nothing may be, and did not remove it" });
+    const second = await run(cwd);
+    expect([second.ran, second.exitCode]).toEqual([["t"], 1]);
+  });
+
+  test("what a test makes for itself, and removes, is no input", async () => {
+    using dir = tempDir("test-cache-finds-own", {
+      ...project,
+      "out/.keep": "",
+      "t.test.ts": testFile(
+        "t",
+        `fs.rmSync(join(dir, "out/own"), { recursive: true, force: true });
+         fs.mkdirSync(join(dir, "out/own"));
+         fs.mkdirSync(join(dir, "out/own/sub"));
+         fs.writeFileSync(join(dir, "out/own/sub/a.txt"), "a");
+         fs.renameSync(join(dir, "out/own/sub/a.txt"), join(dir, "out/own/sub/b.txt"));
+         await Bun.write(join(dir, "out/bun.txt"), "b");
+         fs.unlinkSync(join(dir, "out/bun.txt"));
+         fs.rmSync(join(dir, "out/own"), { recursive: true });`,
+      ),
+    });
+    const cwd = String(dir);
+    expect(outcome(await run(cwd))).toEqual(stored(["t"]));
+    mkdirSync(join(cwd, "out/own"));
+    writeFileSync(join(cwd, "out/bun.txt"), "left by somebody");
+    expect(outcome(await run(cwd))).toEqual(hit("t.test.ts"));
+  });
+
+  test("a file that a test removes has to be there", async () => {
+    using dir = tempDir("test-cache-finds-removed", {
+      ...project,
+      ...data,
+      "t.test.ts": testFile("t", `fs.unlinkSync(join(dir, "data/a.txt"));`),
+    });
+    const cwd = String(dir);
+    const first = await run(cwd);
+    expect(first.unstored).toEqual({
+      "t.test.ts": "data/a.txt was modified while it ran, or just before",
+    });
+    const second = await run(cwd);
+    expect([second.ran, second.exitCode]).toEqual([["t"], 1]);
+  });
+
+  test.skipIf(isWindows)("a device is not read to see whether it changed", async () => {
+    using dir = tempDir("test-cache-finds-device", {
+      ...project,
+      "t.test.ts": testFile(
+        "t",
+        `fs.appendFileSync("/dev/null", "x");
+         fs.symlinkSync("/dev/zero", join(dir, "zero"));
+         const fd = fs.openSync(join(dir, "zero"), "r");
+         expect(fs.readSync(fd, Buffer.alloc(4))).toBe(4);
+         fs.closeSync(fd);
+         fs.unlinkSync(join(dir, "zero"));`,
+      ),
+    });
+    const first = await run(String(dir));
+    expect([first.ran, first.exitCode]).toEqual([["t"], 0]);
+  });
+
+  // The read of a FIFO that nobody writes to does not end.
+  test.skipIf(isWindows)("a read that is still going on when the test file ends is an input", async () => {
+    using dir = tempDir("test-cache-finds-pending", {
+      ...project,
+      ...data,
+      "t.test.ts": testFile(
+        "t",
+        `fs.promises.readFile(join(dir, "data/pipe")).catch(() => {});
+         fs.promises.readFile(join(dir, "data/a.txt"));`,
+      ),
+    });
+    const cwd = String(dir);
+    await using fifo = Bun.spawn({ cmd: ["mkfifo", join(cwd, "data/pipe")] });
+    expect(await fifo.exited).toBe(0);
+    expect(outcome(await run(cwd))).toEqual(stored(["t"]));
+    expect(outcome(await run(cwd))).toEqual(hit("t.test.ts"));
+    writeFileSync(join(cwd, "data/a.txt"), "two");
+    expect(outcome(await run(cwd))).toEqual({ ...stored(["t"]), misses: { "t.test.ts": "data/a.txt changed" } });
+  });
+});
+
+describe.concurrent("bun test --cache and test files that change what others depend on", () => {
+  const always = `Bun.spawnSync({ cmd: [process.execPath, "--version"] });`;
+  const copies = (name: string, from: string, to: string) =>
+    testFile(name, `fs.writeFileSync(join(dir, "${to}"), fs.readFileSync(join(dir, "${from}"), "utf8"));`);
+  const reads = (name: string, path: string) =>
+    testFile(name, `expect(fs.readFileSync(join(dir, "${path}"), "utf8")).toBe("hello");`);
+  /** `file runs after all: why` lines. */
+  const taken = (stderr: string) =>
+    [...stderr.matchAll(/^cache stale (\S+) \((.*)\)$/gm)].map(it => `${it[1]}: ${it[2]}`).sort();
+
+  /** Runs until nothing but the files that always run is left to run. */
+  async function settle(cwd: string, args: string[], cached: string[]) {
+    for (let runs = 0; runs < 6; runs++) {
+      const last = await run(cwd, args);
+      expect(last.exitCode).toBe(0);
+      if (Bun.deepEquals(last.cached, cached)) return;
+    }
+    expect.unreachable("a file is never stored");
+  }
+
+  test.each([[["--isolate"]], [["--parallel=2"]], [[] as string[]], [["--isolate=modules"]]])(
+    "a cached file whose input a file that ran has changed runs after it %j",
+    async args => {
+      using dir = tempDir("test-cache-chain", {
+        ...project,
+        "src.txt": "hello",
+        "out/one.txt": "hello",
+        "out/two.txt": "hello",
+        "a.test.ts": copies("a", "src.txt", "out/one.txt"),
+        "b.test.ts": copies("b", "out/one.txt", "out/two.txt"),
+        "c.test.ts": reads("c", "out/two.txt"),
+        "d.test.ts": testFile("d", ""),
+      });
+      const cwd = String(dir);
+      const all = ["a.test.ts", "b.test.ts", "c.test.ts", "d.test.ts"];
+      // Files that share a global share what they read.
+      const shares = args.length === 0 || args[0] === "--isolate=modules";
+      args = [...args, "--reporter=junit", "--reporter-outfile=report.xml"];
+      await settle(cwd, args, all);
+      writeFileSync(join(cwd, "src.txt"), "bye");
+      const again = await run(cwd, args);
+      expect({ misses: Object.keys(again.misses), ran: again.ran, stale: taken(again.stderr) }).toEqual({
+        misses: ["a.test.ts"],
+        ran: ["a", "b", "c", ...(shares ? ["d"] : [])],
+        stale: [
+          "b.test.ts: out/one.txt changed",
+          "c.test.ts: out/two.txt changed",
+          ...(shares ? ["d.test.ts: out/two.txt changed"] : []),
+        ],
+      });
+      expect(again.stderr).toContain("b.test.ts runs after all: out/one.txt changed during this run");
+      expect(again.stderr).toMatch(/^ 3 pass$/m);
+      expect(again.stderr).toMatch(/^ 1 fail$/m);
+      expect(again.stderr).toContain(`Ran 4 tests across 4 files${shares ? "" : " (1 cached)"}.`);
+      const report = readFileSync(join(cwd, "report.xml"), "utf8");
+      expect([...report.matchAll(/<testcase name="(\w+)"/g)].map(it => it[1]).sort()).toEqual(["a", "b", "c", "d"]);
+      expect(again.exitCode).toBe(1);
+    },
+  );
+
+  test.each([[["--isolate"]], [["--parallel=2"]]])(
+    "a cached file that would import a module that a file which ran has made runs after it %j",
+    async args => {
+      using dir = tempDir("test-cache-made-module", {
+        ...project,
+        "what.txt": "nothing",
+        "gen.js": `export const from = "gen.js";`,
+        "a.test.ts": testFile(
+          "a",
+          `if (fs.readFileSync(join(dir, "what.txt"), "utf8") === "gen.ts")
+             fs.writeFileSync(join(dir, "gen.ts"), 'export const from = "gen.ts";');`,
+        ),
+        "b.test.ts": testFile("b", `expect(from).toBeString();`, `import { from } from "./gen";`),
+      });
+      const cwd = String(dir);
+      await settle(cwd, args, ["a.test.ts", "b.test.ts"]);
+      writeFileSync(join(cwd, "what.txt"), "gen.ts");
+      const made = await run(cwd, args);
+      expect({ ran: made.ran, stale: taken(made.stderr), exitCode: made.exitCode }).toEqual({
+        ran: ["a", "b"],
+        stale: ["b.test.ts: gen.ts changed"],
+        exitCode: 0,
+      });
+    },
+  );
+
+  test.each([[["--isolate"]], [["--parallel=2"]]])(
+    "a cached file whose module a file that ran has edited runs after it %j",
+    async args => {
+      using dir = tempDir("test-cache-edited-module", {
+        ...project,
+        "what.txt": "1",
+        "value.ts": "export const value = 1;",
+        "a.test.ts": testFile(
+          "a",
+          `fs.writeFileSync(join(dir, "value.ts"), "export const value = " + fs.readFileSync(join(dir, "what.txt"), "utf8") + ";");`,
+        ),
+        "b.test.ts": testFile("b", `expect(value).toBe(1);`, `import { value } from "./value";`),
+      });
+      const cwd = String(dir);
+      await settle(cwd, args, ["a.test.ts", "b.test.ts"]);
+      writeFileSync(join(cwd, "what.txt"), "2");
+      const edited = await run(cwd, args);
+      expect({ ran: edited.ran, stale: taken(edited.stderr), exitCode: edited.exitCode }).toEqual({
+        ran: ["a", "b"],
+        stale: ["b.test.ts: value.ts changed"],
+        exitCode: 1,
+      });
+    },
+  );
+
+  test("a result is not stored under the bytes that a module had before another test file edited it", async () => {
+    using dir = tempDir("test-cache-old-key", {
+      ...project,
+      "value.ts": "export const value = 1;",
+      "a.test.ts": testFile("a", `fs.writeFileSync(join(dir, "value.ts"), "export const value = 2;");`),
+      "b.test.ts": testFile("b", `expect(value).toBe(2);`, `import { value } from "./value";`),
+    });
+    const cwd = String(dir);
+    expect(outcome(await run(cwd, ["--isolate"]))).toEqual({
+      ...stored(["a", "b"]),
+      unstored: { "b.test.ts": "value.ts was modified while this run went on" },
+    });
+    // The stored result would be that of these bytes.
+    writeFileSync(join(cwd, "value.ts"), "export const value = 1;");
+    const reverted = await run(cwd, ["--isolate", "./b.test.ts"]);
+    expect([reverted.ran, reverted.exitCode]).toEqual([["b"], 1]);
+  });
+
+  test.each([[["--isolate"]], [["--parallel=2"]]])(
+    "after --bail a cached file whose input has changed does not run and is not counted %j",
+    async args => {
+      using dir = tempDir("test-cache-chain-bail", {
+        ...project,
+        "src.txt": "hello",
+        "out.txt": "hello",
+        "a.test.ts": testFile(
+          "a",
+          `const text = fs.readFileSync(join(dir, "src.txt"), "utf8");
+           fs.writeFileSync(join(dir, "out.txt"), text);
+           expect(text).toBe("hello");`,
+        ),
+        "b.test.ts": reads("b", "out.txt"),
+        "c.test.ts": testFile("c", ""),
+      });
+      const cwd = String(dir);
+      await settle(cwd, args, ["a.test.ts", "b.test.ts", "c.test.ts"]);
+      writeFileSync(join(cwd, "src.txt"), "bye");
+      const bailed = await run(cwd, [...args, "--bail=1"]);
+      expect({ ran: bailed.ran, stale: taken(bailed.stderr) }).toEqual({
+        ran: ["a"],
+        stale: ["b.test.ts: out.txt changed"],
+      });
+      expect(bailed.stderr).toContain("b.test.ts has no result after all: out.txt changed during this run");
+      expect(bailed.stderr).toContain("Ran 2 tests across 2 files (1 cached).");
+      expect(bailed.exitCode).toBe(1);
+    },
+  );
+
+  test("a file whose input another worker changes while it runs is not stored", async () => {
+    using dir = tempDir("test-cache-two-workers", {
+      ...project,
+      "data/a.txt": "old",
+      "a.test.ts": testFile(
+        "a",
+        `while (!fs.existsSync(join(dir, "data/has-read"))) await Bun.sleep(1);
+         fs.writeFileSync(join(dir, "data/a.txt"), "new");`,
+      ),
+      "b.test.ts": testFile(
+        "b",
+        `const path = join(dir, "data/a.txt");
+         expect(fs.readFileSync(path, "utf8")).toBe("old");
+         fs.mkdirSync(join(dir, "data"), { recursive: true });
+         fs.writeFileSync(join(dir, "data/has-read"), "");
+         while (fs.readFileSync(path, "utf8") === "old") await Bun.sleep(1);`,
+      ),
+    });
+    const first = await run(String(dir), ["--parallel=2"], { BUN_TEST_PARALLEL_SCALE_MS: "0" });
+    expect([first.ran, first.exitCode]).toEqual([["a", "b"], 0]);
+    expect(first.unstored).toMatchObject({ "b.test.ts": "data/a.txt was modified while it ran, or just before" });
+  });
+
+  test("a module that a finished file is still loading is not an input of the next one", async () => {
+    using dir = tempDir("test-cache-late-module", {
+      ...project,
+      "late.ts": "export const late = 1;",
+      "a.test.ts": testFile("a", `import("./late");`),
+      "b.test.ts": testFile("b", `await Bun.sleep(0);`),
+    });
+    const cwd = String(dir);
+    expect(outcome(await run(cwd, ["--isolate"]))).toEqual(stored(["a", "b"]));
+    writeFileSync(join(cwd, "late.ts"), "export const late = 2;");
+    const edited = await run(cwd, ["--isolate"]);
+    expect([edited.ran, edited.cached]).toEqual([["a"], ["b.test.ts"]]);
+  });
+
+  test("the file that a cached file wrote is not written again: what reads it runs and says so", async () => {
+    using dir = tempDir("test-cache-no-replay", {
+      ...project,
+      "src.txt": "hello",
+      "out/.keep": "",
+      "a.test.ts": copies("a", "src.txt", "out/one.txt"),
+      "b.test.ts": reads("b", "out/one.txt"),
+    });
+    const cwd = String(dir);
+    await settle(cwd, ["--isolate"], ["a.test.ts", "b.test.ts"]);
+    rmSync(join(cwd, "out/one.txt"));
+    const gone = await run(cwd, ["--isolate"]);
+    expect({ ...outcome(gone), unstored: {} }).toEqual({
+      ...stored(["b"]),
+      cached: ["a.test.ts"],
+      misses: { "b.test.ts": "out/one.txt changed" },
+      exitCode: 1,
+    });
+  });
+});
+
+describe.concurrent("bun test --cache and modules that a test makes, mocks or has a plugin for", () => {
+  const { "package.json": name } = project;
+  const locked = {
+    "package.json": name,
+    "bun.lock": JSON.stringify({ lockfileVersion: 1, workspaces: {}, packages: {} }),
+  };
+  const plugin = (setup: string) => `Bun.plugin({ name: "fixture", setup(build) { ${setup} } });`;
+
+  test("a plugin's answers and what it reads are inputs", async () => {
+    using dir = tempDir("test-cache-plugin", {
+      ...locked,
+      "which.txt": "one",
+      "one.ts": "export default 1;",
+      "two.ts": "export default 2;",
+      "resolves.test.ts": testFile(
+        "resolves",
+        `expect((await import("chosen")).default).toBeNumber();`,
+        plugin(`build.onResolve({ filter: /^chosen$/ }, () => ({
+          path: import.meta.dir + "/" + fs.readFileSync(import.meta.dir + "/which.txt", "utf8") + ".ts",
+        }));`),
+      ),
+      "virtual.test.ts": testFile(
+        "virtual",
+        `expect((await import("virtual:thing")).default).toBe(1);`,
+        plugin(
+          `build.onLoad({ filter: /.*/, namespace: "virtual" }, () => ({ contents: "export default 1;", loader: "js" }));`,
+        ),
+      ),
+    });
+    const cwd = String(dir);
+    const files = ["resolves.test.ts", "virtual.test.ts"];
+    expect(outcome(await run(cwd, ["--isolate"]))).toEqual(stored(["resolves", "virtual"]));
+    expect(outcome(await run(cwd, ["--isolate"]))).toEqual(hit(...files));
+    writeFileSync(join(cwd, "one.ts"), "export default 3;");
+    expect(outcome(await run(cwd, ["--isolate"]))).toEqual({
+      ...stored(["resolves"]),
+      cached: ["virtual.test.ts"],
+      misses: { "resolves.test.ts": "one.ts changed" },
+    });
+    writeFileSync(join(cwd, "which.txt"), "two");
+    expect(outcome(await run(cwd, ["--isolate"]))).toEqual({
+      ...stored(["resolves"]),
+      cached: ["virtual.test.ts"],
+      misses: { "resolves.test.ts": "which.txt changed" },
+    });
+  });
+
+  test("a manual mock is an input, also one that is not there yet", async () => {
+    using dir = tempDir("test-cache-manual-mock", {
+      ...project,
+      "auto.ts": `export const auto = "real";`,
+      "plain.ts": `export const plain = "real";`,
+      "__mocks__/auto.ts": `export const auto = "mocked";`,
+      "t.test.ts": testFile(
+        "t",
+        `vi.mock("./auto");
+         vi.mock("./plain");
+         await import("./auto");
+         await import("./plain");`,
+        `import { vi } from "bun:test";`,
+      ),
+    });
+    const cwd = String(dir);
+    expect(outcome(await run(cwd))).toEqual(stored(["t"]));
+    expect(outcome(await run(cwd))).toEqual(hit("t.test.ts"));
+    writeFileSync(join(cwd, "__mocks__/auto.ts"), `export const auto = "mocked, edited";`);
+    expect(outcome(await run(cwd)).misses).toEqual({ "t.test.ts": "__mocks__/auto.ts changed" });
+    writeFileSync(join(cwd, "__mocks__/plain.ts"), `export const plain = "mocked";`);
+    expect(outcome(await run(cwd)).misses).toEqual({
+      "t.test.ts": 'the module that "__mocks__/plain.ts" names changed',
+    });
+  });
+
+  test("the original of a mocked module is an input of each file that asks for it", async () => {
+    const original = (name: string) =>
+      testFile(
+        name,
+        `expect(await import("./dep")).toMatchObject({ dep: expect.any(String), extra: 1 });`,
+        `import { mock } from "bun:test";
+         mock.module("./dep", async original => ({ ...(await original()), extra: 1 }));`,
+      );
+    using dir = tempDir("test-cache-original", {
+      ...project,
+      "dep.ts": `export const dep = "one";`,
+      "a.test.ts": original("a"),
+      "b.test.ts": original("b"),
+    });
+    const cwd = String(dir);
+    expect(outcome(await run(cwd, ["--isolate"]))).toEqual(stored(["a", "b"]));
+    expect(outcome(await run(cwd, ["--isolate"]))).toEqual(hit("a.test.ts", "b.test.ts"));
+    writeFileSync(join(cwd, "dep.ts"), `export const dep = "two";`);
+    expect((await run(cwd, ["--isolate"])).ran).toEqual(["a", "b"]);
+  });
+
+  test("what a module that the test wrote imports is an input", async () => {
+    using dir = tempDir("test-cache-generated", {
+      ...project,
+      "dep.ts": "export const dep = 1;",
+      "t.test.ts": testFile(
+        "t",
+        `const outside = fs.mkdtempSync(join(os.tmpdir(), "test-cache-generated-"));
+         try {
+           const path = join(outside, "generated.cjs");
+           fs.writeFileSync(path, "module.exports = require(" + JSON.stringify(join(dir, "dep.ts")) + ");");
+           expect(createRequire(import.meta.url)(path).dep).toBeNumber();
+         } finally {
+           fs.rmSync(outside, { recursive: true, force: true });
+         }`,
+        `import os from "node:os"; import { createRequire } from "node:module";`,
+      ),
+    });
+    const cwd = String(dir);
+    expect(outcome(await run(cwd))).toEqual(stored(["t"]));
+    expect(outcome(await run(cwd))).toEqual(hit("t.test.ts"));
+    writeFileSync(join(cwd, "dep.ts"), "export const dep = 2;");
+    expect(outcome(await run(cwd))).toEqual({ ...stored(["t"]), misses: { "t.test.ts": "dep.ts changed" } });
+  });
+
+  test("an addon that Bun refuses to load is an input", async () => {
+    using dir = tempDir("test-cache-refused-addon", {
+      ...project,
+      "build/better_sqlite3.node": "one",
+      "t.test.ts": testFile("t", `expect(() => require("./build/better_sqlite3.node")).toThrow("not yet supported");`),
+    });
+    const cwd = String(dir);
+    expect(outcome(await run(cwd))).toEqual(stored(["t"]));
+    expect(outcome(await run(cwd))).toEqual(hit("t.test.ts"));
+    writeFileSync(join(cwd, "build/better_sqlite3.node"), "two");
+    expect((await run(cwd)).ran).toEqual(["t"]);
+  });
+
+  test("the text of an import is an input, and a pass is served again when the text is back", async () => {
+    using dir = tempDir("test-cache-back", {
+      ...project,
+      "notes.md": "one",
+      "t.test.ts": testFile("t", `expect(notes).toBe("one");`, `import notes from "./notes.md" with { type: "text" };`),
+    });
+    const cwd = String(dir);
+    expect(outcome(await run(cwd))).toEqual(stored(["t"]));
+    writeFileSync(join(cwd, "notes.md"), "two");
+    const failing = await run(cwd);
+    expect([failing.ran, failing.exitCode]).toEqual([["t"], 1]);
+    writeFileSync(join(cwd, "notes.md"), "one");
+    expect(outcome(await run(cwd))).toEqual(hit("t.test.ts"));
+  });
+
+  test("a macro that a module loaded at run time calls is no less a reason to run", async () => {
+    using dir = tempDir("test-cache-macro-late", {
+      ...project,
+      "value.txt": "one",
+      "macro.ts": `import { readFileSync } from "node:fs"; export const read = () => readFileSync("value.txt", "utf8");`,
+      "calls.ts": `import { read } from "./macro" with { type: "macro" }; export const value = read();`,
+      "t.test.ts": testFile("t", `expect((await import("./calls")).value).toBe("one");`),
+    });
+    const cwd = String(dir);
+    const first = await run(cwd);
+    expect([first.skips, first.exitCode]).toEqual([{ "t.test.ts": "macro or import.meta.glob() in calls.ts" }, 0]);
+    writeFileSync(join(cwd, "value.txt"), "two");
+    expect((await run(cwd)).exitCode).toBe(1);
+  });
+});
+
+describe.concurrent("bun test --cache and variables that a test writes", () => {
+  test("a variable is an input if the test reads it, also after it wrote it", async () => {
+    using dir = tempDir("test-cache-env-written", {
+      ...project,
+      "reads.test.ts": testFile("reads", `process.env.FIXTURE_A; process.env.FIXTURE_A = "own";`),
+      "throws.test.ts": testFile(
+        "throws",
+        `expect(() => { process.env.FIXTURE_B = Symbol("x"); }).toThrow(); process.env.FIXTURE_B;`,
+      ),
+      "neither.test.ts": testFile("neither", `process.env.FIXTURE_OWN = "own"; delete process.env.FIXTURE_OWN;`),
+    });
+    const cwd = String(dir);
+    expect(outcome(await run(cwd, ["--isolate"]))).toEqual(stored(["neither", "reads", "throws"]));
+    const changed = await run(cwd, ["--isolate"], { FIXTURE_A: "1", FIXTURE_B: "1", FIXTURE_OWN: "1" });
+    expect([changed.ran, changed.cached, changed.misses]).toEqual([
+      ["reads", "throws"],
+      ["neither.test.ts"],
+      { "reads.test.ts": "env FIXTURE_A changed", "throws.test.ts": "env FIXTURE_B changed" },
+    ]);
+  });
+
+  test.skipIf(!isWindows)("on Windows a variable that every key has is found in any case", async () => {
+    using dir = tempDir("test-cache-env-case", { ...project, "t.test.ts": testFile("t", "") });
+    const cwd = String(dir);
+    expect(outcome(await run(cwd))).toEqual(stored(["t"]));
+    expect((await run(cwd, [], { bun_fixture_option: "1" })).ran).toEqual(["t"]);
+  });
+});
+
 describe.concurrent("bun test --cache and the lists of what was read", () => {
   test("the list is stored under the key and the result beside it", async () => {
     using dir = tempDir("test-cache-inputs-record", {
@@ -2074,9 +2896,10 @@ describe.concurrent("bun test --cache and the lists of what was read", () => {
     const [list, ...others] = Object.values(records(cwd));
     expect(others).toEqual([]);
     const hash = (text: string) => new Bun.CryptoHasher("sha256").update(text).digest("hex");
+    const mode = (path: string) => statSync(join(cwd, path)).mode.toString(8);
     expect(list.replace(/^key [0-9a-f]{64}$/m, "key <key>").replace(/dir:[0-9a-f]{64}/, "dir:<names>")).toBe(
       [
-        "bun-test-cache-inputs 2",
+        "bun-test-cache-inputs 3",
         "key <key>",
         "file t.test.ts",
         "input stat size:0 data/dir/a.txt",
@@ -2085,6 +2908,10 @@ describe.concurrent("bun test --cache and the lists of what was read", () => {
         `input read file:${hash("one")} data/input.txt`,
         `input env set:${hash("1")} FIRST`,
         "input env unset SECOND",
+        `input mode mode:${mode("data/dir/a.txt")} data/dir/a.txt`,
+        `input mode mode:${mode("data/input.txt")} data/input.txt`,
+        // The test writes `ran.log` in the project.
+        "input access dir:rwx .",
         "end",
         "",
       ].join("\n"),
@@ -2103,8 +2930,8 @@ describe.concurrent("bun test --cache and the lists of what was read", () => {
     const path = join(cwd, ".test-cache", name);
     const damaged = [
       list.slice(0, -5),
-      // Format 1 had no module that an earlier test file of the process had loaded.
-      list.replace("bun-test-cache-inputs 2", "bun-test-cache-inputs 1"),
+      // Format 2 did not say what a test could do with a path.
+      list.replace("bun-test-cache-inputs 3", "bun-test-cache-inputs 2"),
       list.replace(/^key ./m, "key z"),
       list.replace("input read", "input wrote"),
       list.replace(/ data\/input\.txt$/m, " data/input.txt extra"),

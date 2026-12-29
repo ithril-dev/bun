@@ -1183,6 +1183,15 @@ mod _async_tasks {
         fn paths(&self) -> [Option<&PathLike<'static>>; 2] {
             [None, None]
         }
+        /// `rm()` with `force`.
+        fn may_be_missing(&self) -> bool {
+            false
+        }
+        /// The flags of `open()` that say what the call does to the last of `paths` if it writes: `O_EXCL` if the
+        /// name has to be free.
+        fn open_flags(&self) -> i32 {
+            0
+        }
         /// The descriptor that the call can keep busy indefinitely.
         #[cfg(windows)]
         fn blocking_fd(&self) -> Option<FD> {
@@ -1208,14 +1217,15 @@ mod _async_tasks {
     /// Forward [`FsArgument`] to the inherent `from_js` each `args::*` struct
     /// already defines.
     macro_rules! impl_fs_argument {
-    ( $( $ty:ty $( => |$args:ident| [$first:expr, $second:expr] )? $( = $fd:ident )? ),+ $(,)? ) => {
+    ( $( $ty:ty $( => |$args:ident| [$first:expr, $second:expr] $( with ($flags:expr) )? )? $( = $fd:ident )? ),+ $(,)? ) => {
         $(
         // SAFETY: `from_js_async` parses paths and data thread-isolated / pinned
         // and rooted; the remaining fields are plain data.
         unsafe impl ThreadIsolatedArg for $ty {}
         impl FsArgument for $ty {
             #[inline] fn from_js(ctx: &JSGlobalObject, arguments: &mut ArgumentsSlice) -> JsResult<Self> { <$ty>::from_js(ctx, arguments) }
-            $( fn paths(&self) -> [Option<&PathLike<'static>>; 2] { let $args = self; [$first, $second] } )?
+            $( fn paths(&self) -> [Option<&PathLike<'static>>; 2] { let $args = self; [$first, $second] }
+            $( fn open_flags(&self) -> i32 { let $args = self; $flags } )? )?
             $( #[cfg(windows)] fn blocking_fd(&self) -> Option<FD> { Some(self.$fd) } )?
         } )+
     };
@@ -1233,15 +1243,14 @@ mod _async_tasks {
         args::Readlink<'static> => |args| [Some(&args.path), None],
         args::Realpath<'static> => |args| [Some(&args.path), None],
         args::Unlink<'static> => |args| [Some(&args.path), None],
-        args::Rm<'static> => |args| [Some(&args.0.path), None],
         args::RmDir<'static> => |args| [Some(&args.path), None],
-        args::Mkdir<'static> => |args| [Some(&args.path), None],
+        args::Mkdir<'static> => |args| [Some(&args.path), None] with (if args.recursive { 0 } else { sys::O::EXCL }),
         args::MkdirTemp<'static> => |args| [Some(&args.prefix), None],
         args::Readdir<'static> => |args| [Some(&args.path), None],
-        args::Open<'static> => |args| [Some(&args.path), None],
+        args::Open<'static> => |args| [Some(&args.path), None] with (args.flags.as_int()),
         args::Exists<'static> => |args| [args.path.as_ref(), None],
         args::Access<'static> => |args| [Some(&args.path), None],
-        args::CopyFile<'static> => |args| [Some(&args.src), Some(&args.dest)],
+        args::CopyFile<'static> => |args| [Some(&args.src), Some(&args.dest)] with (if args.mode.shouldnt_overwrite() { sys::O::EXCL } else { 0 }),
         args::Cp<'static> => |args| [Some(&args.src), Some(&args.dest)],
     );
     impl_fs_argument!(
@@ -1256,6 +1265,20 @@ mod _async_tasks {
         args::Fsync = fd,
         args::Close,
     );
+    // SAFETY: same as `impl_fs_argument!`.
+    unsafe impl ThreadIsolatedArg for args::Rm<'static> {}
+    impl FsArgument for args::Rm<'static> {
+        #[inline]
+        fn from_js(ctx: &JSGlobalObject, arguments: &mut ArgumentsSlice) -> JsResult<Self> {
+            args::Rm::from_js(ctx, arguments)
+        }
+        fn paths(&self) -> [Option<&PathLike<'static>>; 2] {
+            [Some(&self.0.path), None]
+        }
+        fn may_be_missing(&self) -> bool {
+            self.0.force
+        }
+    }
     // SAFETY: same as `impl_fs_argument!`.
     unsafe impl ThreadIsolatedArg for args::Read {}
     impl FsArgument for args::Read {
@@ -1330,6 +1353,9 @@ mod _async_tasks {
         fn paths(&self) -> [Option<&PathLike<'static>>; 2] {
             [path_of(&self.file), None]
         }
+        fn open_flags(&self) -> i32 {
+            self.flag.as_int()
+        }
         #[cfg(windows)]
         fn blocking_fd(&self) -> Option<FD> {
             fd_of(&self.file)
@@ -1348,6 +1374,9 @@ mod _async_tasks {
         }
         fn paths(&self) -> [Option<&PathLike<'static>>; 2] {
             [path_of(&self.0.file), None]
+        }
+        fn open_flags(&self) -> i32 {
+            self.0.flag.as_int()
         }
         #[cfg(windows)]
         fn blocking_fd(&self) -> Option<FD> {
@@ -5585,12 +5614,17 @@ impl NodeFS {
         let template = || [prefix_slice, b"XXXXXX\0"].concat();
 
         let mut name = template();
+        // For who may write in the directory that holds it.
+        let _ = sys::test_inputs::will_write(&name[..name.len() - 1], false);
         #[cfg(windows)]
         let result = windows::mkdtemp(&mut name, bun_boringssl_sys::rand_bytes);
         #[cfg(not(windows))]
         let result = sys::mkdtemp(&mut name);
         match result {
-            Ok(name) => Ok(encode_path_result(name, args.encoding)),
+            Ok(name) => {
+                sys::test_inputs::made_directory(name);
+                Ok(encode_path_result(name, args.encoding))
+            }
             // As Node, whose async forms name what libc tried.
             Err(err) if flavor == Flavor::Sync || cfg!(windows) => {
                 Err(err.with_path(ZStr::from_slice_with_nul(&template()).as_bytes()))
@@ -8058,23 +8092,40 @@ impl NodeFS {
     where
         Op<{ F }>: NodeFSDispatch<R, A>,
     {
-        if sys::test_inputs::is_recording() {
-            record_test_inputs(F, args);
-        }
+        let changes = match sys::test_inputs::is_recording() {
+            true => record_test_inputs(F, args),
+            false => Default::default(),
+        };
         let result = <Op<{ F }> as NodeFSDispatch<R, A>>::run(self, args, flavor);
-        if result.is_err() && sys::test_inputs::is_recording() {
-            record_failure(args);
+        if sys::test_inputs::is_recording() {
+            record_outcome(args, changes, result.as_ref().err());
         }
         result.map_err(|err| error_for_caller(args.paths(), err))
     }
 }
 
-/// `bun test --cache`: what `op` reads of the path it names is an input of the test file that runs. `open()` and
-/// `cp()` say so themselves: whether they read depends on their arguments.
+/// The paths that an operation makes and removes, if it succeeds: for `test_inputs::made`.
+#[derive(Default)]
+struct Changes {
+    removes: Option<Box<[u8]>>,
+    makes: Option<Box<[u8]>>,
+    /// The name of what it makes has to be free.
+    is_exclusive: bool,
+}
+
+/// `bun test --cache`: what `op` reads of the path it names is an input of the test file that runs, and so is what
+/// a write needs to find there. `open()` and `cp()` say themselves what they read: it depends on their arguments.
 #[cold]
-fn record_test_inputs<A: FsArgument>(op: NodeFSFunctionEnum, args: &A) {
+fn record_test_inputs<A: FsArgument>(op: NodeFSFunctionEnum, args: &A) -> Changes {
     use NodeFSFunctionEnum as Op;
-    use sys::test_inputs::Kind;
+    use sys::test_inputs::{self, Kind};
+    let mut changes = Changes::default();
+    let [first, second] = args.paths();
+    let Some(path) = first.map(|path| path.slice()) else {
+        return changes;
+    };
+    changes.is_exclusive =
+        args.open_flags() & sys::O::EXCL != 0 || matches!(op, Op::Symlink | Op::Link);
     let kind = match op {
         Op::Access
         | Op::Exists
@@ -8085,14 +8136,71 @@ fn record_test_inputs<A: FsArgument>(op: NodeFSFunctionEnum, args: &A) {
         | Op::Realpath
         | Op::RealpathNonNative => Kind::Stat,
         Op::Readdir | Op::ReadFile | Op::CopyFile | Op::Link => Kind::Read,
-        _ => return,
+        Op::Open if args.open_flags() & FLAGS_OF_WRITES == 0 => return changes,
+        // It makes nothing, and without the directory it succeeds too.
+        Op::Mkdir
+            if !changes.is_exclusive
+                && sys::directory_exists_at(FD::cwd(), &bun_core::ZBox::from_bytes(path))
+                    .unwrap_or(false) =>
+        {
+            return changes;
+        }
+        Op::Open | Op::WriteFile | Op::AppendFile | Op::Mkdir | Op::Symlink => {
+            changes.makes = test_inputs::will_write(path, changes.is_exclusive);
+            return changes;
+        }
+        // These need what is there, and do not make it.
+        Op::Truncate
+        | Op::Chmod
+        | Op::Lchmod
+        | Op::Chown
+        | Op::Lchown
+        | Op::Utimes
+        | Op::Lutimes => {
+            test_inputs::access(path);
+            return changes;
+        }
+        Op::Unlink | Op::Rmdir | Op::Rm => {
+            changes.removes = test_inputs::will_remove(path, !args.may_be_missing());
+            return changes;
+        }
+        Op::Rename => {
+            changes.removes = test_inputs::will_remove(path, true);
+            changes.makes = second.and_then(|path| test_inputs::will_write(path.slice(), false));
+            return changes;
+        }
+        _ => return changes,
     };
     // Of two paths, the first is the one that is read.
-    if let [Some(path), _] = args.paths() {
-        sys::test_inputs::file(path.slice(), kind);
-        if matches!(op, Op::Realpath | Op::RealpathNonNative) {
-            record_links_above(path.slice());
+    test_inputs::file(path, kind);
+    match op {
+        Op::Access => test_inputs::access(path),
+        Op::Lstat | Op::Stat => test_inputs::mode(path),
+        _ => {}
+    }
+    if matches!(op, Op::Realpath | Op::RealpathNonNative) {
+        record_links_above(path);
+    }
+    if let Some(made) = second {
+        changes.makes = test_inputs::will_write(made.slice(), changes.is_exclusive);
+    }
+    changes
+}
+
+/// An operation that failed says what is there, also one that writes: `mkdir()` of a directory that exists.
+#[cold]
+fn record_outcome<A: FsArgument>(args: &A, changes: Changes, error: Option<&sys::Error>) {
+    if let Some(error) = error {
+        for path in args.paths().into_iter().flatten() {
+            sys::test_inputs::failure(path.slice(), error.get_errno());
         }
+        return;
+    }
+    if let Some(removed) = changes.removes {
+        sys::test_inputs::made(removed, false);
+    }
+    if let Some(made) = changes.makes {
+        sys::test_inputs::made(made, changes.is_exclusive);
     }
 }
 
@@ -8112,14 +8220,6 @@ fn record_links_above(path: &[u8]) {
     }
 }
 
-/// An operation that failed says what is there, also one that writes: `mkdir()` of a directory that exists.
-#[cold]
-fn record_failure<A: FsArgument>(args: &A) {
-    for path in args.paths().into_iter().flatten() {
-        sys::test_inputs::file(path.slice(), sys::test_inputs::Kind::Stat);
-    }
-}
-
 /// As `record_test_inputs`, for `fs.cp()`. What is below a directory that is copied is not followed.
 pub(crate) fn record_test_inputs_of_copy(args: &args::Cp) {
     if !sys::test_inputs::is_recording() {
@@ -8127,6 +8227,7 @@ pub(crate) fn record_test_inputs_of_copy(args: &args::Cp) {
     }
     let src = args.src.slice();
     sys::test_inputs::file(src, sys::test_inputs::Kind::Read);
+    sys::test_inputs::write_begins(args.dest.slice(), true);
     if sys::directory_exists_at(FD::cwd(), &bun_core::ZBox::from_bytes(src)).unwrap_or(false) {
         sys::test_inputs::did(sys::test_inputs::untracked::COPY);
     }

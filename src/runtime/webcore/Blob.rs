@@ -3366,6 +3366,12 @@ pub(crate) fn write_file_internal(
     {
         return Ok(JSPromise::rejected_promise(cx.global(), err.to_js(cx.global())).to_js());
     }
+    if let Some(PathOrFileDescriptor::Path(path)) = destination
+        && !path.slice().starts_with(b"s3://")
+    {
+        let makes_folders = options.mkdirp_if_not_exists != Some(false);
+        bun_sys::test_inputs::write_begins(path.slice(), makes_folders);
+    }
 
     if let Some(mkdir) = options.mkdirp_if_not_exists {
         if mkdir

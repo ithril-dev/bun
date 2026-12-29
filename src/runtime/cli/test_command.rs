@@ -2283,6 +2283,7 @@ impl CommandLineReporter {
     /// A `--parallel` worker never gets here: its `jest.bail` is 0, and the coordinator counts the failures.
     pub(crate) fn bail_out(&self, vm: &VirtualMachine) -> ! {
         if let Some(cache) = self.cache.get() {
+            let _ = cache.recheck(self, true);
             cache.remember_files();
         }
         self.print_summary();
@@ -2321,6 +2322,9 @@ impl CommandLineReporter {
     /// (e.g. bail) so that the report is not lost.
     #[optimize(size)]
     pub(crate) fn write_junit_report_if_needed(&self) {
+        if let Some(cache) = self.cache.get() {
+            cache.report_replayed(self);
+        }
         if let Some(outfile) = self.reporter_outfile.as_deref() {
             self.with_junit(|junit| {
                 let _ = junit.write_to_file(outfile);
@@ -3235,38 +3239,61 @@ impl TestCommand {
             }
 
             // Before a worker starts: the workers get the files that are left.
-            let misses;
-            let files_to_run: &[Interned] = match reporter.cache.get() {
+            let mut misses;
+            let mut files_to_run: &[Interned] = match reporter.cache.get() {
                 Some(cache) => {
                     misses = cache.replay_hits(reporter, test_files);
                     &misses
                 }
                 None => test_files,
             };
-            if ctx.test_options.parallel > 0 {
-                run_compiled::log_step_of_test_run(format_args!(
-                    "{} test files are to run",
-                    files_to_run.len()
-                ));
-                ran_parallel = !files_to_run.is_empty()
-                    && ParallelRunner::run_as_coordinator(
-                        reporter,
-                        vm,
-                        files_to_run,
-                        &mut *ctx,
-                        &mut coverage_options,
-                    )?;
-            } else {
-                // SAFETY: `vm.transpiler.env` is the process-lifetime DotEnv loader pointer.
-                ParallelRunner::set_ids_without_workers(unsafe { &mut *vm.transpiler.get().env });
-            }
-            if !ran_parallel {
-                crate::run_command::start_profilers(vm, ctx);
-                if !files_to_run.is_empty() {
-                    Self::run_all_tests(reporter, vm, files_to_run);
+            let mut has_run_here = false;
+            loop {
+                let run_by_workers = if ctx.test_options.parallel > 0 {
+                    run_compiled::log_step_of_test_run(format_args!(
+                        "{} test files are to run",
+                        files_to_run.len()
+                    ));
+                    let run_by_workers = !files_to_run.is_empty()
+                        && ParallelRunner::run_as_coordinator(
+                            reporter,
+                            vm,
+                            files_to_run,
+                            &mut *ctx,
+                            &mut coverage_options,
+                        )?;
+                    ran_parallel |= run_by_workers;
+                    run_by_workers
+                } else {
+                    // SAFETY: `vm.transpiler.env` is the process-lifetime DotEnv loader pointer.
+                    ParallelRunner::set_ids_without_workers(unsafe {
+                        &mut *vm.transpiler.get().env
+                    });
+                    false
+                };
+                if !run_by_workers {
+                    if !has_run_here {
+                        crate::run_command::start_profilers(vm, ctx);
+                    }
+                    if !files_to_run.is_empty() {
+                        Self::run_all_tests(reporter, vm, files_to_run, has_run_here);
+                        has_run_here = true;
+                    }
+                }
+                let Some(cache) = reporter.cache.get().filter(|_| !files_to_run.is_empty()) else {
+                    break;
+                };
+                // What ran may have written what a file that was not run reads.
+                let bail = reporter.jest.bail;
+                let is_over = bail != 0 && reporter.summary().fail >= bail;
+                misses = cache.recheck(reporter, is_over);
+                files_to_run = &misses;
+                if misses.is_empty() || is_over {
+                    break;
                 }
             }
             if let Some(cache) = reporter.cache.get() {
+                cache.report_replayed(reporter);
                 cache.remember_files();
                 cache.trim();
             }
@@ -3734,11 +3761,13 @@ impl TestCommand {
         reporter_: &'static CommandLineReporter,
         vm_: &VirtualMachine,
         files_: &[Interned],
+        others_ran_before: bool,
     ) {
         struct Context<'a> {
             reporter: &'static CommandLineReporter,
             vm: &'a VirtualMachine,
             files: &'a [Interned],
+            others_ran_before: bool,
         }
         impl<'a> Context<'a> {
             fn begin(&self) {
@@ -3764,6 +3793,23 @@ impl TestCommand {
                     reporter.record_timing(file_name.as_bytes(), started);
                 };
 
+                let leave_file = || {
+                    reporter.jest.default_timeout_override.set(u32::MAX);
+                    Global::mimalloc_cleanup(false);
+                    if isolate {
+                        crate::jsc_hooks::stop_active_handles_for_test_isolation(vm);
+                        vm.swap_global_for_test_isolation();
+                        reporter
+                            .jest
+                            .bun_test_root
+                            .reset_preload_for_test_isolation();
+                        crate::test_runner::Expect::reset_for_test_isolation(vm.global());
+                        crate::dns_jsc::Resolver::reset_for_test_isolation(vm);
+                    }
+                };
+                if self.others_ran_before {
+                    leave_file();
+                }
                 if files.len() > 1 {
                     for (i, file_name) in files[0..files.len() - 1].iter().enumerate() {
                         run(
@@ -3773,18 +3819,7 @@ impl TestCommand {
                                 last: isolate,
                             },
                         );
-                        reporter.jest.default_timeout_override.set(u32::MAX);
-                        Global::mimalloc_cleanup(false);
-                        if isolate {
-                            crate::jsc_hooks::stop_active_handles_for_test_isolation(vm);
-                            vm.swap_global_for_test_isolation();
-                            reporter
-                                .jest
-                                .bun_test_root
-                                .reset_preload_for_test_isolation();
-                            crate::test_runner::Expect::reset_for_test_isolation(vm.global());
-                            crate::dns_jsc::Resolver::reset_for_test_isolation(vm);
-                        }
+                        leave_file();
                     }
                 }
 
@@ -3803,6 +3838,7 @@ impl TestCommand {
                 reporter: reporter_,
                 vm: vm_,
                 files: files_,
+                others_ran_before,
             }
             .begin()
         });

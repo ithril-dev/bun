@@ -99,7 +99,7 @@ c.test.ts:
 Ran 13 tests across 3 files (2 cached). [40.00ms]
 ```
 
-The line is `<path relative to the project> (cached) N pass[, N skip][, N todo]`, with `(cached)` dim and the counts in the colours of the summary. All cached files are listed first, in the order of the run, before the files that run: the lookup happens before the first file is loaded, so the first and last files that *run* get the `beforeAll` / `afterAll` hooks of the preloads, and when every file is cached no preload is loaded at all. `(N cached)` is dim and absent when nothing was cached, so output without hits is byte-identical to a run without `--cache`.
+The line is `<path relative to the project> (cached) N pass[, N skip][, N todo]`, with `(cached)` dim and the counts in the colours of the summary. All cached files are listed first, in the order of the run, before the files that run: the lookup happens before the first file is loaded (and is checked again after the last, decision 55), so the first and last files that *run* get the `beforeAll` / `afterAll` hooks of the preloads, and when every file is cached no preload is loaded at all. `(N cached)` is dim and absent when nothing was cached, so output without hits is byte-identical to a run without `--cache`.
 
 `--dots` and `--only-failures` print nothing for cached files (decided again in phase 4: a dot per test of a file that did not run would say that something ran). Bun turns `--only-failures` on by itself when it runs under an AI coding agent (`Output::is_ai_agent()`: `AGENT=1`, or the variable that such an agent sets), so there a run prints no line per cached file, with or without `--parallel`, and only `(N cached)` in the summary. That, and not `--parallel`, is why such a run shows no lines: `replay_hits` runs before the coordinator and prints the same block in both modes (tested).
 
@@ -233,7 +233,7 @@ The cache is user-global and shared by worktrees, like `GOCACHE`. Keys hold no a
 A list (`encode_record` / `decode_record`):
 
 ```
-bun-test-cache-inputs 2
+bun-test-cache-inputs 3
 key <file_key_hex>
 file src/a.test.ts
 input stat size:120 fixtures/a.json
@@ -465,6 +465,8 @@ The hooks are where a JS API names a path, not in `bun_sys::open` / `stat`. The 
 | `read` | `file:<SHA-256 of the bytes>`, `dir:<SHA-256 of the sorted names, each with whether it is a file, a directory or something else>`, `absent`, or `other` (a FIFO, socket or device is not read) |
 | `stat` | `size:<bytes>`, `dir`, `absent`, `other` |
 | both | `+x` after the state of a file that can be executed; `+link:<SHA-256 of the target>` when the path is a symbolic link, after the state of what it leads to |
+| `mode` | `mode:<st_mode, octal>` or `absent`: what `stat()` and `lstat()` returned (decision 53) |
+| `access` | `file:`, `dir:` or `other:` and which of `rwx` this process has, as in `dir:r-x`, or `absent` (decision 53) |
 | `log` | as `read`, but an empty file is `absent` (decision 49) |
 | `module` | `at:<path>` or `none`; the name is the question (decision 47) |
 | `env` | `set:<SHA-256 of the value>` or `unset`. The value is never written: a cache directory may be shared |
@@ -562,6 +564,7 @@ The list at `<file_key>` is the run-time half of the dependency record of §4.4:
 - `Bun.spawnSync`, `Bun.spawn`, `child_process`, the shell, `Bun.build` not stored, serial and under `--parallel`; a local `Bun.serve` + `fetch` is stored;
 - a shared module that reads at import, in serial, `--isolate`, `--parallel`, `--isolate=modules` and `--parallel --no-isolate`; handing on without `--isolate` and not with it; an edit to a test file still runs that file alone; a spawn keeps later files from being stored; preload reads (file and variable) in three modes;
 - `cacheInputs` (ten changes), `cacheExclude` (serial and parallel), validation of both;
+- what decides what a test finds at a path, test files that change what others depend on, generated and mocked modules, plugins, and variables that a test writes (decisions 52 to 56);
 - the exact text of a list; seven damaged lists; `--watch` with an edit to a fixture, twice.
 
 #### Not done, not verified
@@ -767,6 +770,19 @@ After the cache was run on a large project from two kinds of shell (owner's find
 49. **SQLite opens files that no call names**: the database of an `ATTACH`, and `-wal` and `-journal` beside each. The first is seen by wrapping `xOpen` of its file systems, only when the cache was asked for. The others are `Kind::Log`: another process's commits can be in the `-wal` alone. SQLite makes and removes them itself, so an empty one is the same as none, and one that is gone does not keep the result from being stored. On macOS SQLite is a library of the system that is loaded lazily, and `ATTACH` is not seen there.
 50. **The state of a path says more**: that a file can be executed (`Bun.which`, `fs.access`), where a symbolic link leads (`readlink`, `realpath`, which also records each link among the directories above), and what kind of thing each name of a listed directory is (`withFileTypes`).
 51. **Without `--isolate`, a module that comes from the registry counts too** (it replaces the second half of decision 19). A later file that asks at run time for a module that an earlier one loaded causes no load. The resolver sees the question, so the module is recorded there, and `Cache::hand_on_modules` adds what it imports according to the scan, and the modules that earlier files of the same process loaded and that are not in *their* static closure. What is in it is not handed on, so an edit to one test file still runs that file alone. The coordinator does this for each worker of `--parallel --no-isolate`: the frames are as they were.
+
+Decisions 52 to 56 come from running the scenarios of the test suite of oven-sh/bun#49703 (Greg Nagy, with permission) against this cache. Each was a wrong reuse here, reproduced before the fix; the tests are the groups after "a module that --isolate=modules loads once" in `test-cache-inputs.test.ts`.
+
+52. **A path is followed to the file of the project that it leads to** (`Place` in `test_inputs.rs`). The recorder compared the text of a path with the project root, so a read through a link in a temporary directory, or through `node_modules/<workspace package>`, was dropped, and `link/../a.txt` was recorded as `a.txt` while POSIX reads the file beside what the link leads to. Now a path whose text is not an input, or that has a `..` (POSIX), is walked component by component, up to 40 links; the links of the project on the way are inputs too. A path whose text is in the project is not walked: its state follows links already. Windows folds `..` before it opens a file, so there the text is right.
+53. **What a test may do with a path is an input** (`Recorded::modes`, `Recorded::access`). `stat()` returns the permission bits, so they are recorded as they are. Where only success matters (`access()`, the directory that a write or a removal is in, a target that cannot be written over, the path and the directories above it when a call fails), the state is what is there and which of `rwx` the process has: two checkouts under different umasks still share results. Both are taken when the path is first asked about, and compared when the result is stored: a file that leaves another state behind is not stored. They have no part in the rule on modification times. `rmdir()` that fails with `ENOTEMPTY` has read the names.
+54. **A name that had to be free is an input, and so is a file that had to be there** (`will_write`, `will_remove`, `made`). `mkdir()`, `symlink()`, `link()`, `wx` and `COPYFILE_EXCL` succeed only under a free name. The test that removes what it made leaves nothing for the rule on modification times to see, so the name is recorded on its own, and has to be free when the result is stored. An `unlink()` or `rename()` of a file that the test did not make is a `stat` of it, and since it is gone the result is not stored. What the test itself made or removed before, and all below it, is exempt (`State::owned`): `rm -rf` and then `mkdir` needs nothing to be free. A directory that `mkdir()` with `recursive` found there is not the test's.
+55. **The cached files are looked at again after the others ran** (`Cache::recheck`). A file that runs can write what a cached one reads, or a module that it imports, and a plain run would then fail where this one passed. After the misses, each hit is looked up again, the files of its key are compared with what was hashed (`HashedFiles`), and the directories of its modules are searched for a new name that an import could now find (`gen.ts` beside `gen.js`). What no longer holds is taken off the counts and runs, and then the rest is looked at again. With `--bail` it is taken off the counts and does not run. The lines of the cached files are printed first as before; their part of a JUnit report is written last.
+    - The order is not that of a plain run: a cached file that comes *before* the one that changed its input would have passed there, and here it runs after it and may fail. It fails in the next plain run as well.
+    - Not seen: a new module in a directory where no module of the graph was before, which only a second entry of `paths` in tsconfig.json leads to.
+    - Cost: nothing if every file is cached or none is. Otherwise a second lookup of each hit, and a listing of the directories of its modules before and after. Not measured.
+56. **A result is not stored if a file of its key was written since it was hashed** (`Cache::changed_since_hashed`). The keys are made before the first file runs. If a test file then edited a module, a later one that imports it passed or failed with the new bytes, and its result went under the key of the old ones. Same bytes with a new modification time count as written: what was loaded in between is not known. A project whose preload writes a statically imported file for every test file therefore stores nothing, and `cache nostore` names the file. Cost: a `stat` of each file of the key per stored result. Not measured.
+
+What a test writes is still neither replayed nor an input (Go's rule, above). In #49703 it is part of the record: a file whose output is gone runs again. Here the test that needs the output runs and fails. That is a false alarm and not a wrong pass, and it is in the user docs.
 
 Still open:
 
