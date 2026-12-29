@@ -6,6 +6,7 @@ import { beforeAll, describe, expect, test } from "bun:test";
 import { bunEnv, bunExe, isASAN, isLinux, isWindows, tempDir } from "harness";
 import {
   chmodSync,
+  cpSync,
   existsSync,
   lutimesSync,
   mkdirSync,
@@ -2308,7 +2309,7 @@ describe.concurrent("bun test --cache and what decides what a test finds at a pa
       miss: "run-old/a.txt changed",
     },
     "an extension that a :memory: database loads": {
-      files: { "ext.so": "one", "ext.so.so": "" },
+      files: { "ext.so": "one", [`ext.so.${suffix}`]: "" },
       body: `expect(() => new Database(":memory:").loadExtension(join(dir, "ext.so"))).toThrow();`,
       imports: `import { Database } from "bun:sqlite";`,
       change: edit("ext.so", "two"),
@@ -2841,6 +2842,35 @@ describe.concurrent("bun test --cache and modules that a test makes, mocks or ha
     expect([first.skips, first.exitCode]).toEqual([{ "t.test.ts": "macro or import.meta.glob() in calls.ts" }, 0]);
     writeFileSync(join(cwd, "value.txt"), "two");
     expect((await run(cwd)).exitCode).toBe(1);
+  });
+});
+
+describe.concurrent("bun test --cache in a package of a monorepo", () => {
+  test("what is above the package, up to the lockfile, is an input, and holds in another checkout", async () => {
+    using dir = tempDir("test-cache-monorepo", {
+      here: {
+        "pnpm-lock.yaml": "",
+        "config.txt": "one",
+        "packages/lib/index.ts": "export const lib = 1;",
+        "packages/app/package.json": `{ "name": "app" }`,
+        "packages/app/a.test.ts": testFile(
+          "a",
+          `fs.readFileSync(join(dir, "../../config.txt"));`,
+          `import { lib } from "../lib/index";`,
+        ),
+        "packages/app/b.test.ts": testFile("b", ""),
+      },
+    });
+    const app = (checkout: string) => join(String(dir), checkout, "packages/app");
+    const env = { BUN_TEST_CACHE_DIR: join(String(dir), "cache") };
+    age(join(String(dir), "here"));
+    expect(outcome(await run(app("here"), ["--isolate"], env))).toEqual(stored(["a", "b"]));
+    cpSync(join(String(dir), "here"), join(String(dir), "there"), { recursive: true });
+    expect(outcome(await run(app("there"), ["--isolate"], env))).toEqual(hit("a.test.ts", "b.test.ts"));
+    writeFileSync(join(String(dir), "there/config.txt"), "two");
+    const edited = await run(app("there"), ["--isolate"], env);
+    expect([edited.ran, edited.cached]).toEqual([["a"], ["b.test.ts"]]);
+    expect(Object.keys(edited.misses)).toEqual(["a.test.ts"]);
   });
 });
 
