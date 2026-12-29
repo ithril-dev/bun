@@ -299,7 +299,9 @@ import { Database } from "bun:sqlite";`,
   ];
 
   // A row that is shorter than the parameters would get the `done` callback for the last of them.
-  test.each(families.map(([name, body, change, imports = ""]) => [name, body, change, imports] as const))(
+  // Bun.mmap does not exist on Windows.
+  const here = families.filter(([name]) => !isWindows || name !== "Bun.mmap");
+  test.each(here.map(([name, body, change, imports = ""]) => [name, body, change, imports] as const))(
     "%s",
     async (name, body, change, imports) => {
       using dir = tempDir("test-cache-inputs-family", {
@@ -749,6 +751,7 @@ describe.concurrent("bun test --cache and the environment that a test reads", ()
     ["a spread", "({ ...process.env }).PATH"],
     ["for-in", `(() => { let n = 0; for (const name in process.env) n++; return n; })()`],
     ["JSON.stringify()", "JSON.stringify(Bun.env)"],
+    ["Bun.inspect()", "Bun.inspect(process.env)"],
   ])("a test that lists the variables with %s depends on all of them", async (_, expression) => {
     using dir = tempDir("test-cache-inputs-env-all", { ...project, "t.test.ts": reads(expression) });
     const cwd = String(dir);

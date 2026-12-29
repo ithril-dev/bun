@@ -496,9 +496,12 @@ type RecordEnvRead = (name?: string) => void;
 export function recordingEnv(env: object, record: RecordEnvRead) {
   const proxy = new Proxy(env, {
     get(target, name) {
-      if (typeof name === "string") record(name);
       // The accessors of the target read private fields of it.
-      return target[name];
+      const value = target[name];
+      // On Windows these two functions list the variables without this proxy: toJSON() and what Bun.inspect() calls.
+      if (typeof value === "function" && (typeof name === "symbol" || name === "toJSON")) record();
+      else if (typeof name === "string") record(name);
+      return value;
     },
     has(target, name) {
       if (typeof name === "string") record(name);
