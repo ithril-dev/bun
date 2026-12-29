@@ -428,6 +428,23 @@ import { Database } from "bun:sqlite";`,
     },
   );
 
+  test.skipIf(!isWindows)("Bun.which on Windows: an executable that appears earlier in PATH", async () => {
+    using dir = tempDir("test-cache-inputs-which-windows", {
+      ...project,
+      "first/keep.txt": "",
+      "last/tool.exe": "",
+      "t.test.ts": testFile(
+        "t",
+        `expect(Bun.which("tool", { PATH: [join(dir, "first"), join(dir, "last")].join(";"), cwd: dir })).toBeString();`,
+      ),
+    });
+    const cwd = String(dir);
+    expect(outcome(await run(cwd))).toEqual(stored(["t"]));
+    expect(outcome(await run(cwd))).toEqual(hit("t.test.ts"));
+    writeFileSync(join(cwd, "first/tool.exe"), "");
+    expect((await run(cwd)).misses).toEqual({ "t.test.ts": "first changed" });
+  });
+
   test("process.chdir: whether the directory is there", async () => {
     using dir = tempDir("test-cache-inputs-chdir", {
       ...project,
@@ -751,7 +768,21 @@ describe.concurrent("bun test --cache and the environment that a test reads", ()
     ["a spread", "({ ...process.env }).PATH"],
     ["for-in", `(() => { let n = 0; for (const name in process.env) n++; return n; })()`],
     ["JSON.stringify()", "JSON.stringify(Bun.env)"],
+    // These read the target of the proxy.
     ["Bun.inspect()", "Bun.inspect(process.env)"],
+    ["Bun.inspect() of an object that has it", "Bun.inspect({ env: process.env })"],
+    ["util.inspect()", `require("node:util").inspect(process.env)`],
+    ["util.format()", `require("node:util").format("%o", process.env)`],
+    // On Windows process.env is a proxy without the cache too, and cannot be cloned.
+    ["structuredClone()", isWindows ? "({ ...process.env })" : "structuredClone(process.env)"],
+    ["toEqual()", `(expect(process.env).not.toEqual({ ANY_VARIABLE: "never" }), 1)`],
+    ["Bun.deepEquals()", `Bun.deepEquals(process.env, { ANY_VARIABLE: "never" })`],
+    ["Object.assign()", "Object.assign({}, process.env)"],
+    ["Object.entries()", "Object.entries(process.env).length"],
+    [
+      "a matcher that prints it",
+      `(() => { try { expect(process.env).toBeNull(); } catch (e) { return String(e); } })()`,
+    ],
   ])("a test that lists the variables with %s depends on all of them", async (_, expression) => {
     using dir = tempDir("test-cache-inputs-env-all", { ...project, "t.test.ts": reads(expression) });
     const cwd = String(dir);

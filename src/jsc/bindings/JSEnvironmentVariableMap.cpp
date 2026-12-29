@@ -1112,6 +1112,17 @@ JSC_DEFINE_HOST_FUNCTION(jsRecordEnvRead, (JSGlobalObject * globalObject, JSC::C
     return JSValue::encode(jsUndefined());
 }
 
+JSObject* targetOfRecordingEnv(VM& vm, JSObject* object)
+{
+    if (!TestInputs::wrapsEnv()) [[likely]]
+        return nullptr;
+    auto* proxy = dynamicDowncast<JSC::ProxyObject>(object);
+    if (!proxy || proxy->isRevoked() || !asObject(proxy->handler())->getDirect(vm, WebCore::builtinNames(vm).recordEnvReadPrivateName()))
+        return nullptr;
+    Bun__TestInputs__recordEnv(nullptr, proxy->globalObject() == WebCore::clientData(vm)->testEnvironmentRealm);
+    return proxy->target();
+}
+
 JSObject* recordReadsOfEnvironmentVariables(Zig::GlobalObject* globalObject, JSObject* env)
 {
     VM& vm = globalObject->vm();
@@ -1120,10 +1131,14 @@ JSObject* recordReadsOfEnvironmentVariables(Zig::GlobalObject* globalObject, JSO
     RETURN_IF_EXCEPTION(scope, nullptr);
     JSC::MarkedArgumentBuffer args;
     args.append(env);
-    args.append(JSC::JSFunction::create(vm, globalObject, 1, "recordEnvRead"_s, jsRecordEnvRead, ImplementationVisibility::Private));
+    auto* record = JSC::JSFunction::create(vm, globalObject, 1, "recordEnvRead"_s, jsRecordEnvRead, ImplementationVisibility::Private);
+    args.append(record);
     JSValue result = JSC::profiledCall(globalObject, JSC::ProfilingReason::API, wrap, JSC::getCallData(wrap), globalObject->globalThis(), args);
     RETURN_IF_EXCEPTION(scope, nullptr);
-    return asObject(result);
+    // For what prints a proxy: it reads the target, and no trap runs.
+    auto* proxy = uncheckedDowncast<JSC::ProxyObject>(asObject(result));
+    asObject(proxy->handler())->putDirect(vm, WebCore::builtinNames(vm).recordEnvReadPrivateName(), record);
+    return proxy;
 }
 
 JSObject* createEnvironmentVariablesMap(Zig::GlobalObject* globalObject)

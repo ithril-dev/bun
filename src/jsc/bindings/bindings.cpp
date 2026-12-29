@@ -8,6 +8,7 @@
  *      can be disabled if necessary. Consult cppbind.ts for details.
  */
 #include "root.h"
+#include "JSEnvironmentVariableMap.h"
 #include "RemovableFeatures.h"
 
 #include "CodeGenerationFromStrings.h"
@@ -6441,7 +6442,10 @@ CPP_DECL [[ZIG_EXPORT(nothrow)]] bool JSC__CustomGetterSetter__isSetterNull(JSC:
 
 CPP_DECL JSC::EncodedJSValue Bun__ProxyObject__getInternalField(JSC::EncodedJSValue value, uint32_t id)
 {
-    return JSValue::encode(uncheckedDowncast<ProxyObject>(JSValue::decode(value))->internalField((ProxyObject::Field)id).get());
+    auto* proxy = uncheckedDowncast<ProxyObject>(JSValue::decode(value));
+    if (id == static_cast<uint32_t>(ProxyObject::Field::Target))
+        Bun::targetOfRecordingEnv(proxy->vm(), proxy);
+    return JSValue::encode(proxy->internalField((ProxyObject::Field)id).get());
 }
 
 CPP_DECL JSC::EncodedJSValue Bun__JSValue__getProxyTarget(JSC::EncodedJSValue encoded)

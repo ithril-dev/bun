@@ -1,5 +1,5 @@
 // What the compiler reads in place of src/js/builtins/ProcessObjectInternals.ts, which `bun run` evaluates. The two do the same.
-// Written against that file with the SHA-256 745112f3d2933f0d26c269ebcac50af7e1919bd60b98513bdb3e988ab97d796a.
+// Written against that file with the SHA-256 8a2c3f5d71b0707b66d19b346acaea1e9e942e70a60f52bb445bb8952a92765c.
 // When that file changes, bring the change here and write the new hash: test/internal/second-texts-of-modules.test.ts.
 
 /*
@@ -520,9 +520,12 @@ type RecordEnvRead = (name?: string) => void;
 export function recordingEnv(env: Record<string | symbol, unknown>, record: RecordEnvRead) {
   const proxy = new Proxy(env, {
     get(target, name) {
-      if (typeof name === "string") record(name);
       // The accessors of the target read private fields of it.
-      return target[name];
+      const value = target[name];
+      // On Windows these two functions list the variables without this proxy: toJSON() and what Bun.inspect() calls.
+      if (typeof value === "function" && (typeof name === "symbol" || name === "toJSON")) record();
+      else if (typeof name === "string") record(name);
+      return value;
     },
     has(target, name) {
       if (typeof name === "string") record(name);

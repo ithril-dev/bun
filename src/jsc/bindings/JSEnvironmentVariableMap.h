@@ -83,4 +83,8 @@ JSC::JSObject* createSharedEnvironmentVariablesMap(Zig::GlobalObject* globalObje
 // clone can allowlist them without exposing the latter's declaration.
 bool isProcessEnvClassInfo(const JSC::ClassInfo*);
 
+// `bun test --cache`: for native code that takes the target of a proxy, or a proxy for its target. If it is the one
+// around process.env, all variables count as read, and the result is the target.
+JSC::JSObject* targetOfRecordingEnv(JSC::VM&, JSC::JSObject* proxy);
+
 }

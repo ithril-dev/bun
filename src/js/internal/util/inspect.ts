@@ -2928,6 +2928,8 @@ function getProxyDetails(proxy: unknown, withHandler = true) {
   const isProxy = $isProxyObject(proxy);
   if (!isProxy) return undefined;
   const handler = $getProxyInternalField(proxy as object, $proxyFieldHandler);
+  // `bun test --cache`: that of process.env. What follows lists the target without a trap.
+  (handler as any)?.$recordEnvRead?.();
   // if handler is null, the proxy is revoked
   const target = handler === null ? null : $getProxyInternalField(proxy as object, $proxyFieldTarget);
   if (withHandler) return [target, handler];

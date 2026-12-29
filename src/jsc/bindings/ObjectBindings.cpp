@@ -146,6 +146,8 @@ extern "C" bool JSC__JSObject__isOrdinaryData(JSObject* object, JSGlobalObject* 
     if (info == JSFinalObject::info() || info == Zig::NapiPrototype::info() || info == ObjectPrototype::info() || isProcessEnvClassInfo(info) || AOT::PropertyWalk::isCompiledObject(object))
         return true;
     VM& vm = globalObject->vm();
+    if (auto* env = targetOfRecordingEnv(vm, object); env && isProcessEnvClassInfo(env->classInfo())) [[unlikely]]
+        return true;
     if (!vm.hasCompiledCode()) [[likely]]
         return false;
     AOT::PropertyWalk::materializeLazyProperties(vm, object);
