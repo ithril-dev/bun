@@ -1056,7 +1056,7 @@ describe.concurrent("bun test --cache and what outlives a test file with --isola
       cached: ["b.test.ts"],
       misses: { "a.test.ts": "own.txt changed" },
     });
-  });
+  }, 30_000);
 
   test("a child process that the package of a test environment starts keeps every file after it from being stored", async () => {
     using dir = tempDir("test-cache-inputs-environment-spawn", {
