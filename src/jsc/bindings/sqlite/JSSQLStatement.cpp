@@ -117,6 +117,29 @@ using Bun::SqlitePtr;
 // `bun test --cache`: a database file that a test opens is an input of its result.
 extern "C" void Bun__TestInputs__recordDatabase(const char* path);
 extern "C" void Bun__TestInputs__recordExtension(const char* path);
+extern "C" void Bun__TestInputs__recordLibraryOfProcess(const BunString* path);
+
+#if !LAZY_LOAD_SQLITE
+// `bun test --cache`: SQLite opens databases that no call names, such as that of an ATTACH statement.
+static void recordDatabasesThatSQLiteOpens()
+{
+    using Open = decltype(sqlite3_vfs::xOpen);
+    static WTF::Vector<std::pair<sqlite3_vfs*, Open>> originals;
+    for (auto* vfs = sqlite3_vfs_find(nullptr); vfs; vfs = vfs->pNext)
+        originals.append({ vfs, vfs->xOpen });
+    for (auto& entry : originals) {
+        entry.first->xOpen = [](sqlite3_vfs* vfs, sqlite3_filename name, sqlite3_file* file, int flags, int* outFlags) {
+            if (name && (flags & SQLITE_OPEN_MAIN_DB) && Bun::TestInputs::isRecording())
+                Bun__TestInputs__recordDatabase(name);
+            for (auto& [known, open] : originals) {
+                if (known == vfs)
+                    return open(vfs, name, file, flags, outFlags);
+            }
+            return SQLITE_CANTOPEN;
+        };
+    }
+}
+#endif
 
 // One-time sqlite3_config() calls. Must run before the FIRST sqlite3_open_v2
 // from EITHER bun:sqlite or node:sqlite (they share one library, and config
@@ -130,6 +153,10 @@ extern "C" void Bun__initializeSQLite()
         // A connection is only used by the thread that opened it, so it gets a mutex only with SQLITE_OPEN_FULLMUTEX.
         sqlite3_config(SQLITE_CONFIG_MULTITHREAD);
         enableFastMallocForSQLite();
+#if !LAZY_LOAD_SQLITE
+        if (Bun::TestInputs::wrapsEnv()) [[unlikely]]
+            recordDatabasesThatSQLiteOpens();
+#endif
     });
 }
 
@@ -1128,6 +1155,13 @@ JSC_DEFINE_HOST_FUNCTION(jsSQLStatementSetCustomSQLite, (JSC::JSGlobalObject * l
 
     auto requestedPath = toCString(lexicalGlobalObject, scope, "path"_s, sqliteStrValue);
     RETURN_IF_EXCEPTION(scope, {});
+    // Also where SQLite is built in and the path is not opened.
+    if (Bun::TestInputs::isRecording()) [[unlikely]] {
+        WTF::String library = asString(sqliteStrValue)->value(lexicalGlobalObject);
+        RETURN_IF_EXCEPTION(scope, {});
+        BunString borrowed = Bun::toString(library);
+        Bun__TestInputs__recordLibraryOfProcess(&borrowed);
+    }
 
 #if LAZY_LOAD_SQLITE
     static UTF8CString selectedSQLitePath;

@@ -595,6 +595,7 @@ mod _impl {
                 return Err(global_object.throw_value(e.to_js(global_object)));
             }
         };
+        bun_sys::test_inputs::file(on_disk.as_bytes(), bun_sys::test_inputs::Kind::Stat);
         match vm.set_process_cwd(on_disk) {
             bun_sys::Result::Ok(()) => {
                 bun_core::set_working_directory_in_executable(None);

@@ -103,6 +103,7 @@ pub(crate) fn stat(path: &[u8]) -> i32 {
     // PERF: `exists_at_type`
     // takes a `&ZStr`, so we copy into a NUL-terminated heap buffer here.
     let zpath = bun_core::ZBox::from_bytes(path);
+    bun_sys::test_inputs::file(path, bun_sys::test_inputs::Kind::Stat);
     match bun_sys::exists_at_type(bun_sys::Fd::cwd(), &zpath) {
         Ok(bun_sys::ExistsAtType::File) => 0, // Returns 0 for files.
         Ok(bun_sys::ExistsAtType::Directory) => 1, // Returns 1 for directories.

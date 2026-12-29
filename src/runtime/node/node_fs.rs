@@ -1467,6 +1467,8 @@ mod _async_tasks {
     pub(crate) struct AsyncFSTask<R, A, const F: NodeFSFunctionEnum> {
         pub(crate) result: Maybe<R>,
         pub args: ThreadIsolated<A>,
+        /// `test_inputs::is_lasting()` of the caller.
+        is_lasting: bool,
     }
 
     /// How an async fs operation reports its result: a promise, or the `node:fs` callback, called from the completion.
@@ -1606,7 +1608,9 @@ mod _async_tasks {
                 sync_error_buf: POOL_PATH_BUF.take(),
                 vm: None,
             };
-            this.result = NodeFS::dispatch::<R, A, F>(&mut node_fs, &this.args, Flavor::Async);
+            this.result = sys::test_inputs::run_scheduled(this.is_lasting, || {
+                NodeFS::dispatch::<R, A, F>(&mut node_fs, &this.args, Flavor::Async)
+            });
             // The buffer never shrinks, so one that grew for a path too long to open is not kept.
             if let Ok(path) = node_fs.sync_error_buf.check_len() {
                 POOL_PATH_BUF.set(path);
@@ -1693,6 +1697,7 @@ mod _async_tasks {
                     // Sentinel — overwritten by `run` before any read. `Maybe<R>`
                     // may be niche-optimised; never construct an all-zero `Result`.
                     result: Err(sys::Error::default()),
+                    is_lasting: sys::test_inputs::is_lasting(),
                 },
                 AsyncFSJs {
                     completion,
@@ -8056,8 +8061,11 @@ impl NodeFS {
         if sys::test_inputs::is_recording() {
             record_test_inputs(F, args);
         }
-        <Op<{ F }> as NodeFSDispatch<R, A>>::run(self, args, flavor)
-            .map_err(|err| error_for_caller(args.paths(), err))
+        let result = <Op<{ F }> as NodeFSDispatch<R, A>>::run(self, args, flavor);
+        if result.is_err() && sys::test_inputs::is_recording() {
+            record_failure(args);
+        }
+        result.map_err(|err| error_for_caller(args.paths(), err))
     }
 }
 
@@ -8072,6 +8080,7 @@ fn record_test_inputs<A: FsArgument>(op: NodeFSFunctionEnum, args: &A) {
         | Op::Exists
         | Op::Lstat
         | Op::Stat
+        | Op::Statfs
         | Op::Readlink
         | Op::Realpath
         | Op::RealpathNonNative => Kind::Stat,
@@ -8081,6 +8090,33 @@ fn record_test_inputs<A: FsArgument>(op: NodeFSFunctionEnum, args: &A) {
     // Of two paths, the first is the one that is read.
     if let [Some(path), _] = args.paths() {
         sys::test_inputs::file(path.slice(), kind);
+        if matches!(op, Op::Realpath | Op::RealpathNonNative) {
+            record_links_above(path.slice());
+        }
+    }
+}
+
+/// The real path of `path` changes with each link to a directory in it.
+fn record_links_above(path: &[u8]) {
+    let mut cwd = bun_paths::path_buffer_pool::get();
+    let Ok(cwd) = sys::getcwd_z(&mut cwd) else {
+        return;
+    };
+    let path = bun_paths::Path::resolve(&[cwd.as_bytes(), path]);
+    for dir in bun_paths::ancestors(&path).skip(1) {
+        let is_link = sys::lstat(&bun_paths::Path::from(dir))
+            .is_ok_and(|stat| sys::kind_from_mode(stat.st_mode as _) == sys::FileKind::SymLink);
+        if is_link {
+            sys::test_inputs::file(dir, sys::test_inputs::Kind::Stat);
+        }
+    }
+}
+
+/// An operation that failed says what is there, also one that writes: `mkdir()` of a directory that exists.
+#[cold]
+fn record_failure<A: FsArgument>(args: &A) {
+    for path in args.paths().into_iter().flatten() {
+        sys::test_inputs::file(path.slice(), sys::test_inputs::Kind::Stat);
     }
 }
 

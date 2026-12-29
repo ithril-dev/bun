@@ -735,6 +735,19 @@ impl FSWatcher {
             });
         }
         let file_path: &bun_core::ZStr = &file_path;
+        if bun_sys::test_inputs::is_recording() {
+            use bun_sys::test_inputs;
+            // An event says whether a name is new, so the names in a directory are inputs.
+            test_inputs::file(file_path.as_bytes(), test_inputs::Kind::Read);
+            if args.recursive
+                && bun_sys::directory_exists_at(bun_sys::Fd::cwd(), file_path).unwrap_or(false)
+            {
+                test_inputs::did_at(
+                    bun_paths::without_trailing_sep(file_path.as_bytes()),
+                    test_inputs::untracked::WATCH,
+                );
+            }
+        }
 
         let vm_ref = args.global_this.bun_vm();
         let is_aborted = args.signal.as_ref().is_some_and(|s| s.aborted());

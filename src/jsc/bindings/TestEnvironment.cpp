@@ -4,6 +4,7 @@
 
 #include "BunClientData.h"
 #include "InternalModuleRegistry.h"
+#include "TestInputs.h"
 #include "GeneratedDomContext.h"
 #include "ZigGlobalObject.h"
 #include <JavaScriptCore/AOTRealmStartup.h>
@@ -24,6 +25,15 @@ extern "C" [[ZIG_EXPORT(zero_is_throw)]] JSC::EncodedJSValue Bun__TestGlobals__g
     RELEASE_AND_RETURN(scope, JSC::JSValue::encode(Bun::DeclaredModuleLoad::requireForCommandLine(globalObject, Bun::InternalModuleRegistry::InternalTestGlobals)));
 }
 
+extern "C" void Bun__TestInputs__hasLastingRealm();
+
+// `bun test --cache`: the function of Bun that runs is of the realm whose code called it.
+extern "C" bool Bun__TestInputs__callerIsOfLastingRealm(JSC::VM* vm)
+{
+    auto* realm = WebCore::clientData(*vm)->testEnvironmentRealm;
+    return realm && vm->topEntryFrame && vm->topCallFrame && vm->topCallFrame->lexicalGlobalObject(*vm) == realm;
+}
+
 namespace Bun {
 
 // Not a derived realm of the test file's global, which would be retired with the file.
@@ -42,6 +52,8 @@ static Zig::GlobalObject* lastingRealm(JSC::VM& vm)
 #endif
         JSC::gcProtect(realm);
         clientData->testEnvironmentRealm = realm;
+        if (TestInputs::isRecording())
+            Bun__TestInputs__hasLastingRealm();
     }
     return static_cast<Zig::GlobalObject*>(clientData->testEnvironmentRealm);
 }

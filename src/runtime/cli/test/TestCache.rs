@@ -35,7 +35,7 @@ use bun_paths::Path;
 use bun_ptr::Interned;
 use bun_resolver::fs::FileSystem;
 use bun_sha_hmac::SHA256;
-use bun_sys::test_inputs::{self, Kind as ReadKind, Recorded, untracked};
+use bun_sys::test_inputs::{self, Kind as ReadKind, Recorded, Resolution, untracked};
 
 use crate::Command;
 use crate::cli::test::module_graph_scan::{ContentHash, Contents, ModuleGraphScan, Untracked};
@@ -52,7 +52,7 @@ use crate::test_runner::snapshot::snapshot_file_path_of;
 pub(crate) type Key = [u8; SHA256::DIGEST];
 
 /// Bump when what is hashed, or how, changes.
-const KEY_FORMAT: &[u8] = b"bun-test-cache v6";
+const KEY_FORMAT: &[u8] = b"bun-test-cache v7";
 const DEFAULT_SUBDIR: &[u8] = b"@test@";
 
 /// The subdirectory of the cache directory. Bump with `ENTRY_FORMAT`.
@@ -912,14 +912,20 @@ enum InputKind {
     Env,
     /// The environment variables were listed: every name and value.
     AllEnv,
+    /// What SQLite has beside a database: `ReadKind::Log`.
+    Log,
+    /// Where the resolver finds a module.
+    Module,
 }
 
 impl InputKind {
-    const ALL: [(InputKind, &'static [u8]); 4] = [
+    const ALL: [(InputKind, &'static [u8]); 6] = [
         (InputKind::Stat, b"stat"),
         (InputKind::Read, b"read"),
         (InputKind::Env, b"env"),
         (InputKind::AllEnv, b"allenv"),
+        (InputKind::Log, b"log"),
+        (InputKind::Module, b"module"),
     ];
 
     fn name(self) -> &'static [u8] {
@@ -931,10 +937,12 @@ impl InputKind {
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
 struct Input {
     kind: InputKind,
-    /// A path relative to the working directory, with `/`, or the name of a variable. `*` for `AllEnv`.
+    /// A path relative to the working directory, with `/`, or the name of a variable. `*` for `AllEnv`. Of a
+    /// `Module`: `Question::encode`.
     name: Box<[u8]>,
     /// One word. Of a path: `absent`, `file:<SHA-256 of its bytes>`, `dir:<SHA-256 of its names>`, `size:<bytes>`,
-    /// `dir` or `other`. Of a variable: `unset` or `set:<SHA-256 of its value>`.
+    /// `dir` or `other`, with `+x` for a file that can be executed. Of a variable: `unset` or
+    /// `set:<SHA-256 of its value>`. Of a module: `none` or `at:<path>`.
     state: Box<[u8]>,
 }
 
@@ -942,7 +950,13 @@ impl Input {
     /// What changed, for `BUN_DEBUG_TEST_CACHE`.
     fn shown(&self) -> String {
         match self.kind {
-            InputKind::Stat | InputKind::Read => format!("{}", BStr::new(&self.name)),
+            InputKind::Stat | InputKind::Read | InputKind::Log => {
+                format!("{}", BStr::new(&self.name))
+            }
+            InputKind::Module => {
+                let specifier = strings::split(&self.name, b"\n").nth(2).unwrap_or(b"");
+                format!("the module that \"{}\" names", BStr::new(specifier))
+            }
             InputKind::Env => format!("env {}", BStr::new(&self.name)),
             InputKind::AllEnv => "the environment".into(),
         }
@@ -1200,7 +1214,8 @@ fn decode_record(bytes: &[u8], key: &Key) -> Option<(Vec<Input>, EnvDigests)> {
             b"key" => return None,
             b"input" => {
                 // A file on disk can have any number of these lines.
-                if inputs.len() >= test_inputs::MAX_INPUTS + 1 {
+                // Each module can have two questions with it.
+                if inputs.len() > 3 * test_inputs::MAX_INPUTS {
                     return None;
                 }
                 let mut words = strings::split(value, b" ");
@@ -1261,10 +1276,24 @@ impl RuntimeInputs {
         }
         for (path, kind) in &self.recorded.files {
             out.extend_from_slice(match kind {
+                ReadKind::Log => b"l ",
                 ReadKind::Stat => b"s ",
                 ReadKind::Read => b"r ",
             });
             write_word(&mut out, path);
+            out.push(b'\n');
+        }
+        for asked in &self.recorded.resolutions {
+            let _ = write!(out, "q {} ", u8::from(asked.is_esm));
+            // No path is empty.
+            write_word(&mut out, asked.answer.as_deref().unwrap_or(b""));
+            for word in [&asked.from, &asked.specifier]
+                .into_iter()
+                .chain(&asked.paths)
+            {
+                out.push(b' ');
+                write_word(&mut out, word);
+            }
             out.push(b'\n');
         }
         for path in &self.recorded.modules {
@@ -1304,8 +1333,21 @@ impl RuntimeInputs {
                 b"m" => {
                     inputs.recorded.modules.insert(read_word(value)?);
                 }
-                b"s" | b"r" => {
+                b"q" => {
+                    let mut words = strings::split(value, b" ");
+                    let is_esm = words.next()? == b"1";
+                    let answer = read_word(words.next()?)?;
+                    inputs.recorded.resolutions.insert(Resolution {
+                        is_esm,
+                        answer: (!answer.is_empty()).then_some(answer),
+                        from: read_word(words.next()?)?,
+                        specifier: read_word(words.next()?)?,
+                        paths: words.map(read_word).collect::<Option<_>>()?,
+                    });
+                }
+                b"l" | b"s" | b"r" => {
                     let kind = match tag {
+                        b"l" => ReadKind::Log,
                         b"s" => ReadKind::Stat,
                         _ => ReadKind::Read,
                     };
@@ -1314,8 +1356,7 @@ impl RuntimeInputs {
                 _ => return None,
             }
         }
-        let recorded = &inputs.recorded;
-        let count = recorded.files.len() + recorded.modules.len() + recorded.env.len();
+        let count = inputs.recorded.count();
         (has_start && count <= test_inputs::MAX_INPUTS).then_some(inputs)
     }
 }
@@ -1795,13 +1836,18 @@ fn hex_state(prefix: &str, hash: &ContentHash) -> Box<[u8]> {
         .into()
 }
 
-/// The names in a directory, whatever they name.
+/// The names in a directory, and whether each is a file, a directory or something else.
 fn hash_names(dir: &[u8]) -> bun_sys::Result<ContentHash> {
     let dir = bun_sys::Dir::open(dir)?;
     let mut names: Vec<Box<[u8]>> = Vec::new();
     let mut iterator = bun_sys::dir_iterator::iterate(dir.fd());
     while let Some(entry) = iterator.next()? {
-        names.push(entry.name.slice_u8().into());
+        let kind: &[u8] = match entry.kind() {
+            bun_sys::EntryKind::File => b"/file",
+            bun_sys::EntryKind::Directory => b"/dir",
+            _ => b"/other",
+        };
+        names.push([entry.name.slice_u8(), kind].concat().into());
     }
     names.sort_unstable();
     let mut hasher = KeyHasher::new();
@@ -1860,6 +1906,8 @@ pub(crate) struct Cache {
     tracker: InputTracker,
     /// Of the keys: what a test file loads that is in it is not listed again as something it read.
     scan: Option<ModuleGraphScan>,
+    /// Without `--isolate`, by worker: `hand_on_modules`. `None`: what a file of that process read is not known.
+    handed_on: RefCell<HashMap<usize, Option<BTreeSet<Box<[u8]>>>>>,
     /// The modules of the preloads, relative to the working directory: in every key.
     preload_modules: BTreeSet<Box<[u8]>>,
     /// The directory of the lockfile, or the working directory: only what is below it is an input.
@@ -2059,6 +2107,7 @@ impl Cache {
             file_parts,
             hashed,
             stored_modules: RefCell::new(KnownFiles::new()),
+            handed_on: RefCell::new(HashMap::default()),
             changed,
         })
     }
@@ -2079,6 +2128,38 @@ impl Cache {
 
     /// What `path` is now, as the one word of an `Input`, and when it became that.
     fn file_state(&self, path: &[u8], kind: ReadKind) -> bun_sys::Result<(Box<[u8]>, Modified)> {
+        let (state, modified) = self.followed_state(path, kind)?;
+        let name = Path::from(path);
+        let mut buffer = bun_paths::path_buffer_pool::get();
+        let Ok(length) = bun_sys::readlink(&name, &mut buffer[..]) else {
+            return Ok((state, modified));
+        };
+        // `fs.readlink()` and `fs.realpath()` say where the link leads.
+        let target = match bun_paths::strip_prefix(&buffer[..length], &self.project_root) {
+            Some(below) => below,
+            None => &buffer[..length],
+        };
+        let target = hash_value(target);
+        let state = format!(
+            "{}+link:{}",
+            BStr::new(&state),
+            bun_core::fmt::hex_lower(&target)
+        );
+        let link = Modified::of(&bun_sys::lstat(&name)?);
+        let last = if link.ns > modified.ns {
+            link
+        } else {
+            modified
+        };
+        Ok((state.into_bytes().into(), last))
+    }
+
+    /// As `file_state`, of what a symbolic link at `path` leads to.
+    fn followed_state(
+        &self,
+        path: &[u8],
+        kind: ReadKind,
+    ) -> bun_sys::Result<(Box<[u8]>, Modified)> {
         use bun_sys::{E, FileKind};
         let stat = match bun_sys::stat(&Path::from(path)) {
             Ok(stat) => stat,
@@ -2099,12 +2180,20 @@ impl Cache {
         };
         let modified = Modified::of(&stat);
         let file_kind = bun_sys::kind_from_mode(stat.st_mode as _);
+        if kind == ReadKind::Log && stat.st_size == 0 {
+            return Ok((Box::from(&b"absent"[..]), modified));
+        }
+        // `fs.accessSync()` and `Bun.which()` ask for it.
+        let suffix = match file_kind == FileKind::File && stat.st_mode & 0o111 != 0 {
+            true => "+x",
+            false => "",
+        };
         let state: Box<[u8]> = match (file_kind, kind) {
             (FileKind::File, ReadKind::Stat) => {
-                format!("size:{}", stat.st_size).into_bytes().into()
+                format!("size:{}{suffix}", stat.st_size).into_bytes().into()
             }
             (FileKind::Directory, ReadKind::Stat) => Box::from(&b"dir"[..]),
-            (FileKind::File | FileKind::Directory, ReadKind::Read) => {
+            (FileKind::File | FileKind::Directory, ReadKind::Read | ReadKind::Log) => {
                 let signature = stat_signature(&stat);
                 if let Some((known, state)) = self.states.borrow().get(path)
                     && *known == signature
@@ -2114,7 +2203,9 @@ impl Cache {
                 let state = match file_kind {
                     FileKind::File => {
                         let contents = bun_sys::File::read_from(bun_sys::Fd::cwd(), path)?;
-                        hex_state("file:", &hash_value(&contents))
+                        let mut state = hex_state("file:", &hash_value(&contents)).into_vec();
+                        state.extend_from_slice(suffix.as_bytes());
+                        state.into()
                     }
                     _ => hex_state("dir:", &hash_names(path)?),
                 };
@@ -2172,6 +2263,12 @@ impl Cache {
         let kind = match input.kind {
             InputKind::Env => return Some(self.env_state(&input.name)),
             InputKind::AllEnv => return Some(self.all_env_state()),
+            InputKind::Module => {
+                let asked = self.decode_question(&input.name)?;
+                let answer = VirtualMachine::get().resolve_again(&asked);
+                return Some(self.answer_state(answer.as_deref()));
+            }
+            InputKind::Log => ReadKind::Log,
             InputKind::Stat => ReadKind::Stat,
             InputKind::Read => ReadKind::Read,
         };
@@ -2180,6 +2277,94 @@ impl Cache {
             self.inputs.borrow_mut().push(path.as_bytes().into());
         }
         (self.file_state(&path, kind).ok()).map(|(state, _)| state)
+    }
+
+    /// A question to the resolver, as the name of an input: a line for whether it is as `import` or `require()`
+    /// asks and whether the specifier is a path of the project, and one each for the directory it was asked from,
+    /// the specifier and each of `paths`. The paths are relative to the working directory.
+    fn encode_question(&self, asked: &Resolution) -> Box<[u8]> {
+        let top_level_dir = FileSystem::get().top_level_dir();
+        let is_of_project = bun_paths::is_absolute(&asked.specifier)
+            && bun_paths::strip_prefix(&asked.specifier, &self.project_root).is_some();
+        let mut lines: Vec<Box<[u8]>> = vec![
+            Box::from(match (asked.is_esm, is_of_project) {
+                (true, false) => &b"import"[..],
+                (true, true) => b"import-path",
+                (false, false) => b"require",
+                (false, true) => b"require-path",
+            }),
+            relative_to_root(top_level_dir, &asked.from),
+            match is_of_project {
+                true => relative_to_root(top_level_dir, &asked.specifier),
+                false => asked.specifier.clone(),
+            },
+        ];
+        lines.extend((asked.paths.iter()).map(|path| relative_to_root(top_level_dir, path)));
+        lines.join(&b'\n').into()
+    }
+
+    fn decode_question(&self, name: &[u8]) -> Option<Resolution> {
+        let mut lines = strings::split(name, b"\n");
+        let absolute = |path: &[u8]| -> Box<[u8]> { self.absolute(path).as_bytes().into() };
+        let (is_esm, is_of_project) = match lines.next()? {
+            b"import" => (true, false),
+            b"import-path" => (true, true),
+            b"require" => (false, false),
+            b"require-path" => (false, true),
+            _ => return None,
+        };
+        let from = absolute(lines.next()?);
+        let specifier = lines.next()?;
+        Some(Resolution {
+            is_esm,
+            from,
+            specifier: match is_of_project {
+                true => absolute(specifier),
+                false => specifier.into(),
+            },
+            paths: lines.map(absolute).collect(),
+            answer: None,
+        })
+    }
+
+    fn answer_state(&self, answer: Option<&[u8]>) -> Box<[u8]> {
+        let Some(path) = answer else {
+            return Box::from(&b"none"[..]);
+        };
+        let mut state = b"at:".to_vec();
+        let top_level_dir = FileSystem::get().top_level_dir();
+        match bun_paths::strip_prefix(path, &self.project_root) {
+            Some(_) => write_word(&mut state, &relative_to_root(top_level_dir, path)),
+            None => write_word(&mut state, path),
+        }
+        state.into()
+    }
+
+    /// Where a module that no scan has found was loaded from depends on what is beside it too: `./dir/name` is
+    /// `name.ts` until there is a `name.tsx`.
+    fn questions_of_module(path: &[u8]) -> impl Iterator<Item = Resolution> {
+        let named = |path: &[u8]| {
+            let name = bun_paths::basename(path);
+            let extension = bun_paths::extension(name).len();
+            let stem = &name[..name.len() - extension];
+            let from = bun_paths::dirname_or_root(path);
+            (!stem.is_empty()).then(|| Resolution {
+                is_esm: false,
+                from: from.into(),
+                specifier: [b"./", stem].concat().into(),
+                paths: Vec::new(),
+                answer: None,
+            })
+        };
+        let holder = bun_paths::dirname_or_root(path);
+        let is_index = bun_paths::basename(path).starts_with(b"index.");
+        (named(path).into_iter()).chain(is_index.then(|| Resolution {
+            is_esm: false,
+            from: bun_paths::dirname_or_root(holder).into(),
+            specifier: [b"./", bun_paths::basename(holder)].concat().into(),
+            paths: Vec::new(),
+            answer: None,
+        }))
     }
 
     /// What the file read, as it is stored. `Err`: why its result cannot be stored.
@@ -2197,6 +2382,10 @@ impl Cache {
                 "called Bun.build() or served an HTML file",
             ),
             (untracked::COPY, "copied a directory with fs.cp()"),
+            (
+                untracked::WATCH,
+                "watched a directory and all below it with fs.watch()",
+            ),
             (untracked::CC, "compiled C with cc() of bun:ffi"),
             (untracked::TOO_MANY, "read too many files or variables"),
         ];
@@ -2211,6 +2400,7 @@ impl Cache {
             None => Vec::new(),
         };
         let mut inputs = Vec::new();
+        let mut questions = BTreeSet::new();
         let files = (read.recorded.files.iter()).map(|(path, kind)| (path, *kind));
         // A file that was read both ways is listed once: `files` has it.
         let modules = (read.recorded.modules.iter())
@@ -2232,11 +2422,16 @@ impl Cache {
             if is_in_key {
                 continue;
             }
+            if read.recorded.modules.contains(path) {
+                questions.extend(Self::questions_of_module(path));
+            }
             let shown = BStr::new(&name);
             let (state, modified) = self
                 .file_state(path, kind)
                 .map_err(|err| format!("cannot read {shown}: {}", BStr::new(err.name())))?;
-            if modified.is_since(read.started_ns) {
+            // SQLite may have made the file and removed it. What it held is in the database, which was then modified.
+            let is_absent_log = kind == ReadKind::Log && *state == *b"absent";
+            if !is_absent_log && modified.is_since(read.started_ns) {
                 return Err(format!("{shown} was modified while it ran, or just before"));
             }
             if self.watches {
@@ -2244,11 +2439,38 @@ impl Cache {
             }
             inputs.push(Input {
                 kind: match kind {
+                    ReadKind::Log => InputKind::Log,
                     ReadKind::Stat => InputKind::Stat,
                     ReadKind::Read => InputKind::Read,
                 },
                 name,
                 state,
+            });
+        }
+        for asked in &read.recorded.resolutions {
+            inputs.push(Input {
+                kind: InputKind::Module,
+                name: self.encode_question(asked),
+                state: self.answer_state(asked.answer.as_deref()),
+            });
+        }
+        for asked in questions {
+            VirtualMachine::get().forget_folders_of(&asked);
+            let answer = VirtualMachine::get().resolve_again(&asked);
+            if let Some(answer) = &answer {
+                // It may have appeared after the module was loaded.
+                let is_new = bun_sys::lstat(&Path::from(&**answer))
+                    .map_or(true, |stat| Modified::of(&stat).is_since(read.started_ns));
+                if is_new {
+                    let shown = relative_to_root(top_level_dir, answer);
+                    let shown = BStr::new(&shown);
+                    return Err(format!("{shown} was modified while it ran, or just before"));
+                }
+            }
+            inputs.push(Input {
+                kind: InputKind::Module,
+                name: self.encode_question(&asked),
+                state: self.answer_state(answer.as_deref()),
             });
         }
         if read.recorded.all_env {
@@ -2270,6 +2492,7 @@ impl Cache {
             }
         }
         inputs.sort_unstable();
+        inputs.dedup();
         let mut stored_modules = self.stored_modules.borrow_mut();
         for (path, hash) in in_key {
             stored_modules.insert(path, known_state(Some(&hash)));
@@ -2518,6 +2741,8 @@ impl Cache {
             *now -= *before;
         }
         counted.retried -= earlier.retried;
+        let mut inputs = Some(self.tracker.end_file());
+        self.hand_on_modules(0, test_file, &mut inputs);
         self.store(
             test_file,
             Outcome {
@@ -2527,7 +2752,7 @@ impl Cache {
                 elapsed_ns: now_ns().saturating_sub(before.started_ns),
                 snapshots: SnapshotUse::of(reporter).unstorable_since(before.snapshots),
                 tests: self.tests.replace(Some(Vec::new())),
-                inputs: Some(self.tracker.end_file()),
+                inputs,
             },
         );
     }
@@ -2537,6 +2762,7 @@ impl Cache {
     /// `FileDone` said, `tests` what its `TestDone` frames had after the line to print.
     pub(crate) fn store_from_worker(
         &self,
+        worker: usize,
         test_file: &[u8],
         counted: Summary,
         unhandled_errors: u32,
@@ -2545,6 +2771,8 @@ impl Cache {
         inputs: &[u8],
         tests: &[Box<[u8]>],
     ) {
+        let mut inputs = RuntimeInputs::decode(inputs);
+        self.hand_on_modules(worker, test_file, &mut inputs);
         if !self.keys.contains_key(test_file) {
             return;
         }
@@ -2562,9 +2790,63 @@ impl Cache {
                 elapsed_ns,
                 snapshots,
                 tests,
-                inputs: RuntimeInputs::decode(inputs),
+                inputs,
             },
         );
+    }
+
+    /// Without `--isolate`, a module stays in the registry for the test files after the one that loaded it: one
+    /// that asks for it at run time loads nothing. So `inputs`, of a file that has run in `worker`, gets
+    /// - all that the modules it asked for import, and
+    /// - the modules that the files before it loaded and that no scan has found in what those files import. What
+    ///   is found there is not handed on: an edit to one test file would run every file after it.
+    #[optimize(size)]
+    fn hand_on_modules(&self, worker: usize, test_file: &[u8], inputs: &mut Option<RuntimeInputs>) {
+        // With `--isolate=modules` each file has a registry: what outlives it is recorded as a file (decision 39).
+        if strings::contains(&self.mode, b"modules") {
+            return;
+        }
+        let mut handed_on = self.handed_on.borrow_mut();
+        let earlier = (handed_on.entry(worker)).or_insert_with(|| Some(BTreeSet::new()));
+        let (Some(read), Some(known)) = (inputs.as_mut(), earlier.as_mut()) else {
+            *earlier = None;
+            *inputs = None;
+            return;
+        };
+        if !read.shared {
+            return;
+        }
+        let modules = &mut read.recorded.modules;
+        let mut unforeseen = modules.clone();
+        unforeseen.remove(test_file);
+        if let Some(scan) = &self.scan {
+            let top_level_dir = FileSystem::get().top_level_dir();
+            if let Ok(deps) = file_deps(scan, top_level_dir, test_file) {
+                unforeseen.retain(|path| {
+                    let name = relative_to_root(top_level_dir, path);
+                    let place = deps
+                        .modules
+                        .binary_search_by(|(module, _)| module.cmp(&name));
+                    place.is_err() && !self.preload_modules.contains(&name)
+                });
+            }
+            let mut seen = vec![false; scan.len()];
+            let mut stack: Vec<_> = (unforeseen.iter())
+                .filter_map(|path| scan.index_of(path))
+                .collect();
+            while let Some(index) = stack.pop() {
+                if core::mem::replace(&mut seen[index as usize], true) {
+                    continue;
+                }
+                if let Some(path) = scan.file(index) {
+                    unforeseen.insert(path.into());
+                }
+                stack.extend_from_slice(scan.imports(index));
+            }
+        }
+        modules.extend(unforeseen.iter().cloned());
+        modules.extend(known.iter().cloned());
+        known.extend(unforeseen);
     }
 
     #[optimize(size)]

@@ -3,11 +3,14 @@
 //! `RECORDING`, in C++ as well (`TestInputs.h`).
 //!
 //! The hooks are where a JS API names a path (`NodeFS::dispatch`, `Bun.file()`, the walker of `Bun.Glob`, the
-//! module loader, `process.dlopen()`, `dlopen()` of `bun:ffi`, `bun:sqlite`, `Bun.mmap()`), not in the system calls: what Bun reads for itself (the
-//! resolver's directory listings, its caches) says nothing of a test.
+//! module loader, the answers of the resolver, `process.dlopen()`, `dlopen()` of `bun:ffi`, `bun:sqlite` and what
+//! SQLite opens itself, `Bun.mmap()`, `Bun.which()`, `fs.watch()`, `process.chdir()`), not in the system calls:
+//! what Bun reads for itself (the resolver's directory listings, its caches) says nothing of a test.
 
+use core::cell::Cell;
 use core::sync::atomic::{AtomicBool, Ordering};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 
 use bun_core::{Fd, Mutex, strings};
 use bun_paths::Path;
@@ -22,6 +25,9 @@ static ENV_IS_BUNS: AtomicBool = AtomicBool::new(false);
 /// How a path was used. The greater one says more of the file, and is the one kept.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Kind {
+    /// The `-wal` or `-journal` of a database, which SQLite reads if it is there and not empty, and may make and
+    /// remove itself.
+    Log,
     /// Whether it is there, what it is and how long it is.
     Stat,
     /// What it holds: the bytes of a file, the names in a directory.
@@ -35,6 +41,8 @@ pub mod untracked {
     pub const BUILD: u32 = 1 << 2;
     /// `fs.cp()` of a directory.
     pub const COPY: u32 = 1 << 4;
+    /// `fs.watch()` of a directory with all below it.
+    pub const WATCH: u32 = 1 << 6;
     /// `cc()` of `bun:ffi`.
     pub const CC: u32 = 1 << 5;
     /// More paths or names than `MAX_INPUTS`, or more bytes than `MAX_BYTES`.
@@ -53,10 +61,25 @@ pub struct Recorded {
     /// The modules that were loaded, by absolute path. Apart from `files`: test files that share a global share
     /// what they read, but a module that one of them loads is its own.
     pub modules: BTreeSet<Box<[u8]>>,
+    /// What was asked without loading a module, or found none.
+    pub resolutions: BTreeSet<Resolution>,
     pub env: BTreeSet<Box<[u8]>>,
     /// The variables were listed: every one of them is an input.
     pub all_env: bool,
     pub untracked: u32,
+}
+
+/// A question to the resolver, and its answer. The answer is what the test saw, not what is there when it ends.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub struct Resolution {
+    pub is_esm: bool,
+    /// The directory that it was asked from.
+    pub from: Box<[u8]>,
+    pub specifier: Box<[u8]>,
+    /// `paths` of `require.resolve()`.
+    pub paths: Vec<Box<[u8]>>,
+    /// `None`: there is no such module.
+    pub answer: Option<Box<[u8]>>,
 }
 
 impl Recorded {
@@ -64,10 +87,15 @@ impl Recorded {
         Recorded {
             files: BTreeMap::new(),
             modules: BTreeSet::new(),
+            resolutions: BTreeSet::new(),
             env: BTreeSet::new(),
             all_env: false,
             untracked: 0,
         }
+    }
+
+    pub fn count(&self) -> usize {
+        self.files.len() + self.modules.len() + self.resolutions.len() + self.env.len()
     }
 
     /// Adds what `later` has to what was read before it. The modules are those of `later` alone.
@@ -77,6 +105,7 @@ impl Recorded {
             *known = (*known).max(kind);
         }
         self.modules = later.modules;
+        self.resolutions.extend(later.resolutions);
         self.env.extend(later.env);
         self.all_env |= later.all_env;
         self.untracked |= later.untracked;
@@ -86,7 +115,7 @@ impl Recorded {
 struct State {
     recorded: Recorded,
     /// What was read in the realm that outlives the test files with `--isolate` (the package of a test
-    /// environment). It is read once, so it is an input of every file from then on.
+    /// environment), and libraries of the process. It is read once, so it is an input of every file from then on.
     lasting: Recorded,
     bytes: usize,
     /// Only what is below one of these is an input.
@@ -131,19 +160,56 @@ pub fn take() -> Recorded {
         let known = recorded.files.entry(path.clone()).or_insert(kind);
         *known = (*known).max(kind);
     }
+    (recorded.resolutions).extend(state.lasting.resolutions.iter().cloned());
     (recorded.env).extend(state.lasting.env.iter().cloned());
     recorded.all_env |= state.lasting.all_env;
+    recorded.untracked |= state.lasting.untracked;
     recorded
+}
+
+/// There is a realm that outlives the test files. Not before `start`.
+static HAS_LASTING_REALM: AtomicBool = AtomicBool::new(false);
+/// Whether the code that called into Bun is of that realm. `None`: no JavaScript runs on this thread.
+static CALLER_IS_LASTING: OnceLock<fn() -> Option<bool>> = OnceLock::new();
+
+thread_local! {
+    /// On a thread of the pool: `is_lasting()` of the call that scheduled what it runs.
+    static SCHEDULED_BY_LASTING: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+pub fn has_lasting_realm(caller_is_lasting: fn() -> Option<bool>) {
+    CALLER_IS_LASTING.get_or_init(|| caller_is_lasting);
+    HAS_LASTING_REALM.store(true, Ordering::Release);
+}
+
+/// Whether what is read now is for `State::lasting`. It is if nothing says who reads.
+pub fn is_lasting() -> bool {
+    HAS_LASTING_REALM.load(Ordering::Acquire)
+        && (SCHEDULED_BY_LASTING.get())
+            .or_else(|| CALLER_IS_LASTING.get().and_then(|it| it()))
+            .unwrap_or(true)
+}
+
+/// Runs what a call scheduled, for which `is_lasting()` was `is_lasting`.
+#[inline]
+pub fn run_scheduled<R>(is_lasting: bool, run: impl FnOnce() -> R) -> R {
+    if !is_recording() {
+        return run();
+    }
+    SCHEDULED_BY_LASTING.set(Some(is_lasting));
+    let result = run();
+    SCHEDULED_BY_LASTING.set(None);
+    result
 }
 
 #[inline]
 pub fn file(path: &[u8], kind: Kind) {
     if is_recording() {
-        record_file(None, path, Some(kind), false);
+        record_file(None, path, Some(kind), is_lasting());
     }
 }
 
-/// A module that the realm which outlives the test files loaded: see `State::lasting`.
+/// As `file`, of something that the process reads once and keeps: see `State::lasting`.
 #[inline]
 pub fn lasting_file(path: &[u8]) {
     if is_recording() {
@@ -163,7 +229,7 @@ pub fn module(path: &[u8]) {
 #[inline]
 pub fn file_at(dir: Fd, path: &[u8], kind: Kind) {
     if is_recording() {
-        record_file(Some(dir), path, Some(kind), false);
+        record_file(Some(dir), path, Some(kind), is_lasting());
     }
 }
 
@@ -196,7 +262,47 @@ pub fn lasting_env(name: Option<&[u8]>) {
 #[inline]
 pub fn did(what: u32) {
     if is_recording() {
-        STATE.lock().recorded.untracked |= what;
+        record_untracked(what, is_lasting());
+    }
+}
+
+/// As `did`, if `path` can be an input.
+#[inline]
+pub fn did_at(path: &[u8], what: u32) {
+    if is_recording() && STATE.lock().is_input(path) {
+        record_untracked(what, is_lasting());
+    }
+}
+
+#[cold]
+fn record_untracked(what: u32, is_lasting: bool) {
+    let mut state = STATE.lock();
+    state.recorded.untracked |= what;
+    if is_lasting {
+        state.lasting.untracked |= what;
+    }
+}
+
+/// The resolver was asked where a module is, for something that does not load what it finds, or found nothing.
+#[cold]
+pub fn resolution(asked: Resolution) {
+    let is_lasting = is_lasting();
+    let mut state = STATE.lock();
+    // What is asked in a package about other packages is as the lockfile says.
+    let is_input = state.is_input(&asked.from)
+        || (bun_paths::is_absolute(&asked.specifier) && state.is_input(&asked.specifier))
+        || asked.paths.iter().any(|path| state.is_input(path));
+    if !is_input {
+        return;
+    }
+    if is_lasting {
+        state.lasting.resolutions.insert(asked.clone());
+    }
+    let len = asked.from.len()
+        + asked.specifier.len()
+        + asked.paths.iter().map(|it| it.len()).sum::<usize>();
+    if !state.recorded.resolutions.contains(&asked) && state.has_room_for(len) {
+        state.recorded.resolutions.insert(asked);
     }
 }
 
@@ -224,14 +330,8 @@ fn record_file(dir: Option<Fd>, path: &[u8], kind: Option<Kind>, is_lasting: boo
         Path::resolve(&[base, path])
     };
     let absolute = absolute.as_bytes();
-    if strings::contains(absolute, bun_paths::NODE_MODULES_NEEDLE) {
-        return;
-    }
-    let is_below = |dirs: &[Box<[u8]>]| {
-        (dirs.iter()).any(|dir| bun_paths::strip_prefix(absolute, dir).is_some())
-    };
     let mut state = STATE.lock();
-    if !is_below(&state.roots) || is_below(&state.excluded) {
+    if !state.is_input(absolute) {
         return;
     }
     let Some(kind) = kind else {
@@ -241,7 +341,8 @@ fn record_file(dir: Option<Fd>, path: &[u8], kind: Option<Kind>, is_lasting: boo
         return;
     };
     if is_lasting {
-        state.lasting.files.insert(absolute.into(), kind);
+        let known = state.lasting.files.entry(absolute.into()).or_insert(kind);
+        *known = (*known).max(kind);
     }
     if let Some(known) = state.recorded.files.get_mut(absolute) {
         *known = (*known).max(kind);
@@ -269,10 +370,18 @@ fn record_env(name: Option<&[u8]>, is_lasting: bool) {
 }
 
 impl State {
+    /// Whether what is at `path`, which is absolute, can be an input.
+    fn is_input(&self, path: &[u8]) -> bool {
+        let is_below = |dirs: &[Box<[u8]>]| {
+            (dirs.iter()).any(|dir| bun_paths::strip_prefix(path, dir).is_some())
+        };
+        !strings::contains(path, bun_paths::NODE_MODULES_NEEDLE)
+            && is_below(&self.roots)
+            && !is_below(&self.excluded)
+    }
+
     fn has_room_for(&mut self, len: usize) -> bool {
-        let recorded = &self.recorded;
-        let count = recorded.files.len() + recorded.modules.len() + recorded.env.len();
-        if count >= MAX_INPUTS || self.bytes + len > MAX_BYTES {
+        if self.recorded.count() >= MAX_INPUTS || self.bytes + len > MAX_BYTES {
             self.recorded.untracked |= untracked::TOO_MANY;
             return false;
         }

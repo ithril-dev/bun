@@ -4907,6 +4907,88 @@ impl VirtualMachine {
         )
     }
 
+    #[cold]
+    fn record_resolution(
+        &self,
+        specifier: &[u8],
+        source: &[u8],
+        is_esm: bool,
+        is_a_file_path: bool,
+        answer: Option<&[u8]>,
+    ) {
+        // Such as "bun:wrap".
+        if answer.is_some_and(|path| !bun_paths::is_absolute(path)) {
+            return;
+        }
+        let source = normalize_source(source);
+        let from = match (source == MAIN_FILE_NAME, is_a_file_path) {
+            (true, _) => self.top_level_dir(),
+            (false, true) => bun_resolver::fs::PathName::init(path_without_query(source))
+                .dir_with_trailing_slash(),
+            (false, false) => source,
+        };
+        let absolute = |dir: &[u8]| -> Box<[u8]> {
+            let dir = bun_paths::Path::resolve(&[self.top_level_dir(), dir]);
+            bun_paths::without_trailing_sep(&dir).into()
+        };
+        let paths = self.transpiler.get().resolver.custom_dir_paths;
+        bun_sys::test_inputs::resolution(bun_sys::test_inputs::Resolution {
+            is_esm,
+            from: absolute(from),
+            specifier: specifier.into(),
+            paths: (paths.unwrap_or_default().iter())
+                .map(|path| absolute(path.to_utf8().slice()))
+                .collect(),
+            answer: answer.map(Into::into),
+        });
+    }
+
+    /// So that `resolve_again` sees what a test has just written: the listings that the resolver has of the
+    /// folders where it looks for `asked` can be older.
+    pub fn forget_folders_of(&self, asked: &bun_sys::test_inputs::Resolution) {
+        let kind = match asked.is_esm {
+            true => bun_ast::ImportKind::Stmt,
+            false => bun_ast::ImportKind::Require,
+        };
+        (self.transpiler).with_mut(|t| {
+            if bun_resolver::is_package_path(&asked.specifier) {
+                (t.resolver).bust_dir_cache_of_new_package(&asked.from, &asked.specifier, kind);
+            } else {
+                let path = bun_resolver::path_of_specifier(&asked.specifier, kind);
+                let path = bun_paths::Path::resolve(&[&asked.from, &path]);
+                t.resolver.bust_dir_cache_of_new_file(&asked.from, &path);
+            }
+        });
+    }
+
+    /// What the answer to `asked` is now. Installs nothing.
+    pub fn resolve_again(&self, asked: &bun_sys::test_inputs::Resolution) -> Option<Box<[u8]>> {
+        let _unread_log = self.log.set_for_scope(bun_ast::Log::default());
+        let paths: Vec<bun_core::String> = (asked.paths.iter())
+            .map(|path| bun_core::String::clone_utf8(path))
+            .collect();
+        let custom_dir_paths = (!paths.is_empty()).then(|| {
+            // SAFETY: `paths` outlives the call to `_resolve` below, after which the slot is empty again.
+            unsafe { bun_ptr::detach_lifetime(&paths[..]) }
+        });
+        (self.transpiler).with_mut(|t| t.resolver.custom_dir_paths = custom_dir_paths);
+        let mut result = ResolveFunctionResult::default();
+        let resolved = self._resolve(
+            &mut result,
+            &asked.specifier,
+            &asked.from,
+            if asked.is_esm {
+                ModuleSystem::Esm
+            } else {
+                ModuleSystem::CommonJs
+            },
+            false,
+            bun_resolver::GlobalCache::disable,
+        );
+        (self.transpiler).with_mut(|t| t.resolver.custom_dir_paths = None);
+        resolved.is_ok().then(|| result.path.into())
+    }
+
     #[inline(never)]
     fn resolve_with_resolver(
         global: &JSGlobalObject,
@@ -4943,6 +5025,16 @@ impl VirtualMachine {
         );
         if mode == ResolveMode::Esm {
             (jsc_vm.transpiler).with_mut(|t| t.resolver.resolves_for_code_from_disk = false);
+        }
+        // `bun test --cache`
+        if bun_sys::test_inputs::is_recording() {
+            if mode.only_resolves() || resolve_result.is_err() {
+                let answer = resolve_result.is_ok().then_some(result.path);
+                jsc_vm.record_resolution(specifier, source, mode.is_esm(), is_a_file_path, answer);
+            } else {
+                // Also where it is read, but the registry can have it from an earlier test file.
+                bun_sys::test_inputs::module(result.path);
+            }
         }
         if let Err(err) = resolve_result {
             let mut log = log.end();

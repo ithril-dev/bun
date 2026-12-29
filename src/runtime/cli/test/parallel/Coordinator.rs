@@ -538,6 +538,7 @@ impl<'a> Coordinator<'a> {
                 .map_or(&[][..], |file| &file.tests);
             let path = self.schedule.path(idx);
             cache.store_from_worker(
+                slot,
                 path,
                 counted,
                 unhandled,

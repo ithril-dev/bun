@@ -295,10 +295,40 @@ pub(crate) fn which<'a>(
         .path
         .unwrap_or_else(|| vm.env_loader().get(b"PATH").unwrap_or(b""));
     let cwd = options.cwd.unwrap_or_else(|| vm.top_level_dir());
+    if bun_sys::test_inputs::is_recording() {
+        record_which(command, options.path.is_none(), path, cwd);
+    }
 
     bun_which::which(path, cwd, command)
         .map(|bin_path| heap.create_utf8_string(&bin_path))
         .transpose()
+}
+
+/// `bun test --cache`: every place where `bun_which::which` looks for `command`.
+#[cold]
+fn record_which(command: &[u8], is_path_of_env: bool, path: &[u8], cwd: &[u8]) {
+    use bun_sys::test_inputs::{self, Kind};
+    let record = |dir: &[u8]| {
+        // On Windows it is tried with several extensions.
+        match cfg!(windows) {
+            true => test_inputs::file(dir, Kind::Read),
+            false => test_inputs::file(&bun_paths::Path::resolve(&[dir, command]), Kind::Stat),
+        }
+    };
+    let cwd = bun_paths::Path::resolve(&[bun_core::top_level_dir(), cwd]);
+    if bun_paths::is_absolute(command) || strings::contains_any(command, b"/\\") {
+        let whole = bun_paths::Path::resolve(&[&cwd, command]);
+        return match cfg!(windows) {
+            true => test_inputs::file(bun_paths::dirname_or_root(&whole), Kind::Read),
+            false => test_inputs::file(&whole, Kind::Stat),
+        };
+    }
+    if is_path_of_env {
+        test_inputs::env(Some(b"PATH"));
+    }
+    for segment in strings::tokenize(path, &[bun_paths::DELIMITER]) {
+        record(&bun_paths::Path::resolve(&[&cwd, segment]));
+    }
 }
 
 fn apply_inspect_options(
@@ -1606,7 +1636,28 @@ pub(crate) mod environment_variables {
         bun_sys::test_inputs::file(path.to_utf8().slice(), bun_sys::test_inputs::Kind::Read);
     }
 
-    /// `name` is what `bun:sqlite` was asked to open.
+    /// `path` is the library that every database of the process is opened with from here on.
+    #[unsafe(no_mangle)]
+    extern "C" fn Bun__TestInputs__recordLibraryOfProcess(path: &bun_core::String) {
+        if !bun_sys::test_inputs::is_recording() {
+            return;
+        }
+        bun_sys::test_inputs::lasting_file(path.to_utf8().slice());
+    }
+
+    /// `TestEnvironment.cpp` has made the realm that outlives the test files.
+    #[unsafe(no_mangle)]
+    extern "C" fn Bun__TestInputs__hasLastingRealm() {
+        bun_sys::test_inputs::has_lasting_realm(|| {
+            unsafe extern "C" {
+                safe fn Bun__TestInputs__callerIsOfLastingRealm(vm: &bun_jsc::VM) -> bool;
+            }
+            let vm = VirtualMachine::get_or_null()?;
+            Some(Bun__TestInputs__callerIsOfLastingRealm(vm.global().vm()))
+        });
+    }
+
+    /// `name` is what `bun:sqlite` was asked to open, or SQLite itself for `ATTACH`.
     ///
     /// # Safety
     /// `name` is NUL-terminated.
@@ -1621,7 +1672,12 @@ pub(crate) mod environment_variables {
             path = bun_core::strings::split_once_char(uri, b'?').map_or(uri, |(path, _)| path);
         }
         if !path.is_empty() && !path.starts_with(b":") {
-            bun_sys::test_inputs::file(path, bun_sys::test_inputs::Kind::Read);
+            use bun_sys::test_inputs::{self, Kind};
+            test_inputs::file(path, Kind::Read);
+            // What another process has committed can be in the first of them alone.
+            for suffix in ["-wal", "-journal"] {
+                test_inputs::file(&[path, suffix.as_bytes()].concat(), Kind::Log);
+            }
         }
     }
 
