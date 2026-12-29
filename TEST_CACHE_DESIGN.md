@@ -566,7 +566,7 @@ The list at `<file_key>` is the run-time half of the dependency record of §4.4:
 
 #### Not done, not verified
 
-- Windows and macOS were compiled (`bun run rust:check-all`, 12 targets) and not run. (Before the merge; both run now.) On Windows `env_state` looks a name up without regard to case, and `Bun.mmap` does not exist. On macOS the `clonefile` path of `fs.cp` (not stored) never ran.
+- Windows and macOS were compiled (`bun run rust:check-all`, 12 targets) and not run. (Before the merge. Since then the tests have run on Windows; macOS was neither compiled nor run after it.) On Windows `env_state` looks a name up without regard to case, and `Bun.mmap` does not exist. On macOS the `clonefile` path of `fs.cp` (not stored) never ran.
 - No audit at the system-call level that the hooks see every read (R12).
 - The recorder is not inherited by a child that is Bun; files with a computed `import()` stay uncacheable; no in-file opt-out; `--changed` and `--since-last-run` do not read the lists (§10).
 - The test fixtures of this repository's own suites (`test/node_modules`) are not installed in this worktree: `test/js/bun/glob/scan.test.ts` and `test/js/node/process/process.test.js` could not be loaded, before or after the change.
